@@ -10,6 +10,7 @@ import { StatusBar } from './components/StatusBar';
 import { SpreadCanvas, isRightHandPage, isRectoPage, groupIntoSpreads } from './components/SpreadCanvas';
 import { ExportDialog, ExportOptions } from './components/ExportDialog';
 import { WelcomeModal } from './components/WelcomeModal';
+import { GuidedTour } from './components/GuidedTour';
 import { NewBookWizardModal, NewBookRequest, NewBookWizardOpenOptions, applyBookKindToParagraphs, bookKindSettings } from './components/NewBookWizardModal';
 import { addRecentProject, getRecentProjects, updateProjectClosedTime, removeRecentProject, isDemoProject, purgeAllDemoProjects, resolveTemplateIndex } from './services/recentProjectsStore';
 import { CustomTemplate } from './services/customTemplatesStore';
@@ -166,6 +167,7 @@ export class TypesetOkApp {
   // Feature modals are built on first use (they are hidden at startup).
   private welcomeModalInstance?: WelcomeModal;
   private newBookWizardInstance?: NewBookWizardModal;
+  private readonly guidedTour = new GuidedTour();
   private settingsModalInstance?: SettingsModal;
   private aboutModalInstance?: AboutModal;
   private updatesDrawerInstance?: UpdatesDrawer;
@@ -760,7 +762,8 @@ export class TypesetOkApp {
       onPreflightClick: () => this.openPreflightDialog(),
       onWordCountClick: () => this.openTextStatsDialog(),
       onPageClick: () => this.showPagesViewer(),
-      onExportPdf: () => this.handleSystemAction('export-pdf')
+      onExportPdf: () => this.handleSystemAction('export-pdf'),
+      onOpenTour: () => this.guidedTour.start()
     });
     this.root.appendChild(this.statusBar.element);
     // The structure bar starts on the Gemara flow; show its localized name.
@@ -990,6 +993,13 @@ export class TypesetOkApp {
             editorEl?.focus();
           }
         }
+        return;
+      }
+
+      // F1: Guided tour
+      if (e.key === 'F1') {
+        e.preventDefault();
+        if (this.hasOpenDocument) this.guidedTour.start();
         return;
       }
 
@@ -3550,6 +3560,7 @@ export class TypesetOkApp {
     this.showDocumentTitle(name, false);
     this.welcomeModal.setHasOpenDocument(true);
     this.welcomeModal.hide();
+    this.guidedTour.scheduleFirstRun();
 
     this.showToast(tf('toastProjectCreated', { name }));
   }
@@ -3704,6 +3715,7 @@ export class TypesetOkApp {
       this.hasOpenDocument = true;
       this.welcomeModal.setHasOpenDocument(true);
       this.welcomeModal.hide();
+      this.guidedTour.scheduleFirstRun();
       this.canvas.scrollToPage(0);
       addRecentProject({
         name: displayTitle,
@@ -3793,6 +3805,7 @@ export class TypesetOkApp {
     });
     this.welcomeModal.setHasOpenDocument(true);
     this.welcomeModal.hide();
+    this.guidedTour.scheduleFirstRun();
     this.showToast(tf('toastOpenFile', { path: baseName }));
   }
 
@@ -3930,6 +3943,7 @@ export class TypesetOkApp {
     this.hasOpenDocument = true;
     this.welcomeModal.setHasOpenDocument(true);
     this.welcomeModal.hide();
+    this.guidedTour.scheduleFirstRun();
 
     this.documentState = importResultToDocumentState(result, templateType, options.settings ? { settings: options.settings } : undefined);
     if (options.settings) {

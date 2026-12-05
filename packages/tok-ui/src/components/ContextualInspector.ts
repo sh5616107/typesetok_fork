@@ -148,6 +148,7 @@ export class ContextualInspector {
     this.callbacks = callbacks;
     this.element = document.createElement('aside');
     this.element.className = 'tok-inspector-bar';
+    this.element.dataset.tour = 'inspector';
     this.element.dir = i18n.getDirection();
     this.element.setAttribute('aria-label', t('inspAriaLabel'));
 
@@ -552,6 +553,7 @@ export class ContextualInspector {
       className: 'tok-btn tok-btn-block tok-btn-sm',
       icon: 'sparkle',
       iconSize: 14,
+      attrs: { 'data-tour': 'text-cleanup' },
       onClick: () => this.callbacks.onOpenTextCleanup?.()
     }));
     sacredCard.appendChild(button(t('menuNakdan'), {

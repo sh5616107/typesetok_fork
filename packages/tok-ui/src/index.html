@@ -1014,6 +1014,19 @@
     .tok-wiz-pv-notes p { margin: 0; text-align: justify; }
     .tok-wiz-cap { text-align: center; font-size: 13px; }
     .tok-wiz-cap-size { font-weight: 600; }
+
+    /* ---- Guided tour ---- */
+    .tok-tour-shade { position: fixed; inset: 0; z-index: 9500; }
+    .tok-tour-shade.tok-tour-dim { background: var(--tok-scrim); }
+    .tok-tour-ring { position: fixed; z-index: 9501; pointer-events: none; border: 2px solid var(--tok-accent-primary); border-radius: var(--tok-radius); box-shadow: 0 0 0 9999px var(--tok-scrim); transition: left .25s cubic-bezier(.2,.7,.2,1), top .25s cubic-bezier(.2,.7,.2,1), width .25s cubic-bezier(.2,.7,.2,1), height .25s cubic-bezier(.2,.7,.2,1); }
+    .tok-tour-ring[hidden] { display: none; }
+    .tok-tour-card { position: fixed; z-index: 9502; width: 300px; max-width: calc(100vw - 16px); background: var(--tok-bg-elevated); color: var(--tok-text-primary); border: 1px solid var(--tok-border-subtle); border-radius: var(--tok-radius-lg); padding: 12px 14px 10px; box-shadow: var(--tok-shadow-modal); transition: left .25s cubic-bezier(.2,.7,.2,1), top .25s cubic-bezier(.2,.7,.2,1); }
+    .tok-tour-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; font-size: 14px; }
+    .tok-tour-count { color: var(--tok-text-muted); font-size: 12px; white-space: nowrap; }
+    .tok-tour-text { margin: 8px 0 12px; font-size: 13px; line-height: 1.55; color: var(--tok-text-secondary); }
+    .tok-tour-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .tok-tour-nav { display: flex; gap: 6px; }
+    @media (prefers-reduced-motion: reduce) { .tok-tour-ring, .tok-tour-card { transition: none; } }
     .tok-dropzone.tok-drag { background: var(--tok-accent-soft); border-color: var(--tok-accent-text); color: var(--tok-accent-text); }
     .tok-welcome-foot { height: 40px; flex: none; display: flex; align-items: center; gap: 18px; padding: 0 24px; border-top: 1px solid var(--tok-border-subtle); font-size: 12px; color: var(--tok-text-secondary); }
     .tok-welcome-foot .tok-grow { flex: 1; }
