@@ -330,7 +330,7 @@ export class StructureBar {
     this.element.appendChild(this.rail);
 
     // ---- Panel ----
-    this.panel = el('aside', 'tok-structure-bar', { id: 'tok-side-panel' });
+    this.panel = el('aside', 'tok-structure-bar', { id: 'tok-side-panel', 'data-tour': 'book-panel' });
     this.panel.hidden = !this.panelOpen;
     this.element.appendChild(this.panel);
 

@@ -208,7 +208,8 @@ export class TopSystemBar {
       type: 'button',
       'aria-haspopup': 'menu',
       'aria-expanded': 'false',
-      title: t('topBarFileAndMenu')
+      title: t('topBarFileAndMenu'),
+      'data-tour': 'file-menu'
     });
     menuBtn.appendChild(icon('folder', 14));
     menuBtn.appendChild(el('span', undefined, undefined, t('topBarFileAndMenu')));
@@ -224,7 +225,7 @@ export class TopSystemBar {
       { id: 'normal', label: 'רגיל' },
       { id: 'typesetting', label: 'עימוד' }
     ];
-    const wsGroup = el('div', 'tok-seg tok-seg-compact', { role: 'group', 'aria-label': 'מצב עבודה' });
+    const wsGroup = el('div', 'tok-seg tok-seg-compact', { role: 'group', 'aria-label': 'מצב עבודה', 'data-tour': 'work-modes' });
     for (const wm of wsModes) {
       const wb = el('button', 'tok-seg-btn', {
         type: 'button',
@@ -243,7 +244,7 @@ export class TopSystemBar {
     }
     start.appendChild(wsGroup);
 
-    const search = el('button', 'tok-search-pill', { type: 'button', 'aria-keyshortcuts': 'Control+K' });
+    const search = el('button', 'tok-search-pill', { type: 'button', 'aria-keyshortcuts': 'Control+K', 'data-tour': 'command-search' });
     search.appendChild(icon('search', 14));
     search.appendChild(el('span', undefined, undefined, t('topBarSearchPlaceholder')));
     search.appendChild(kbd('Ctrl K'));
