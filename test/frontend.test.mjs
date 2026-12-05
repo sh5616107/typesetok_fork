@@ -4621,3 +4621,48 @@ describe('Footnote anchors reach the engine', () => {
     assert.deepEqual(root.sections[0].flows.map((f) => f.flow_type), ['Main', 'Footnote']);
   });
 });
+
+describe('Guided tour', () => {
+  const read = (rel) => fs.readFileSync(path.join(rootDir, rel), 'utf-8').replace(/\r\n/g, '\n');
+
+  test('eleven stops, each with Hebrew and English text', async () => {
+    const { TOUR_STOPS } = await loadTs('packages/tok-ui/src/components/GuidedTour.ts');
+    const { strings } = await loadTs('packages/tok-ui/src/i18n.ts');
+    assert.equal(TOUR_STOPS.length, 11);
+    for (const s of TOUR_STOPS) {
+      for (const k of [s.titleKey, s.textKey]) assert.ok(strings[k]?.he && strings[k]?.en, k);
+    }
+    for (const k of ['tourButton', 'tourCounter', 'tourSkip', 'tourPrev', 'tourNext', 'tourFinish']) {
+      assert.ok(strings[k]?.he && strings[k]?.en, k);
+    }
+  });
+
+  test('every stop target is marked with data-tour in the workbench', async () => {
+    const { TOUR_STOPS } = await loadTs('packages/tok-ui/src/components/GuidedTour.ts');
+    const src = ['StructureBar', 'SpreadCanvas', 'ContextualInspector', 'TopSystemBar', 'StatusBar']
+      .map((c) => read(`packages/tok-ui/src/components/${c}.ts`)).join('\n');
+    for (const s of TOUR_STOPS.filter((s) => s.target)) {
+      assert.ok(src.includes(`'data-tour': '${s.target}'`) || src.includes(`dataset.tour = '${s.target}'`), s.target);
+    }
+  });
+
+  test('card goes below the target when it fits, otherwise above, and stays inside the window', async () => {
+    const { placeCard } = await loadTs('packages/tok-ui/src/components/GuidedTour.ts');
+    const view = { w: 1000, h: 800 };
+    const card = { w: 300, h: 150 };
+    const top = placeCard({ left: 100, top: 10, right: 200, bottom: 40, width: 100, height: 30 }, card, view);
+    assert.deepEqual(top, { left: 8, top: 52 });
+    const low = placeCard({ left: 600, top: 760, right: 700, bottom: 790, width: 100, height: 30 }, card, view);
+    assert.equal(low.top, 760 - 12 - 150);
+    assert.ok(low.left + card.w <= view.w - 8);
+  });
+
+  test('F1, the status bar button and the first open of a book start the tour', () => {
+    const app = read('packages/tok-ui/src/app.ts');
+    assert.ok(app.includes("if (e.key === 'F1')") && app.includes('this.guidedTour.start()'));
+    assert.ok(app.includes('onOpenTour: () => this.guidedTour.start()'));
+    assert.equal(app.split('this.guidedTour.scheduleFirstRun();').length - 1, 4);
+    const tour = read('packages/tok-ui/src/components/GuidedTour.ts');
+    assert.ok(tour.includes("TOUR_SEEN_KEY = 'tok_tour_seen'"));
+  });
+});

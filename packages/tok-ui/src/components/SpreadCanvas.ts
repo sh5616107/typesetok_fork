@@ -163,7 +163,7 @@ export class SpreadCanvas {
   constructor(callbacks: SpreadCanvasCallbacks) {
     this.callbacks = callbacks;
     this.element = el('div', 'tok-canvas-shell');
-    this.scroller = el('main', 'tok-canvas-container', { dir: 'rtl', tabindex: '-1' });
+    this.scroller = el('main', 'tok-canvas-container', { dir: 'rtl', tabindex: '-1', 'data-tour': 'pages' });
     this.element.appendChild(this.scroller);
 
     const virtualizerHost = el('div', 'tok-virtualizer-host', { 'aria-hidden': 'true', style: 'display:none;' });
