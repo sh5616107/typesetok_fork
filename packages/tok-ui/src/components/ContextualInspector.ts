@@ -66,6 +66,7 @@ export interface InspectorCallbacks {
   onApplyTemplate?: (templateId: string) => void;
   onPreviewTemplate?: (templateId: string | null) => void;
   onPanelModeChange?: (mode: InspectorPanelMode) => void;
+  onOpenTableOfContents?: () => void;
 }
 
 const FLOW_COLORS: Record<string, string> = { gemara: '#1E4A9E', rashi: '#B45309', tosafot: '#15803D', notes: '#7C3AED' };
@@ -588,39 +589,16 @@ export class ContextualInspector {
       }
       container.appendChild(grid);
     } else if (stepNum === 2) {
-      const sizes = ['17x24', '15x21', '12x17', 'A5', 'B5', 'A4'];
-      const row = el('div', 'tok-wiz-field-row');
-      row.appendChild(el('label', undefined, undefined, 'גודל עמוד'));
-      const sel = el('select', 'tok-select') as HTMLSelectElement;
-      for (const s of sizes) {
-        const opt = el('option', undefined, { value: s }, s) as HTMLOptionElement;
-        if (this.documentSettings.pageSize === s) opt.selected = true;
-        sel.appendChild(opt);
-      }
-      sel.addEventListener('change', () => {
-        this.callbacks.onDocumentChange({ pageSize: sel.value as DocumentSettings['pageSize'] });
-        this.completedWizardSteps.add(2);
-      });
-      row.appendChild(sel);
-      container.appendChild(row);
-
-      const mRow = el('div', 'tok-wiz-field-row');
-      const mLab = el('span', undefined, { style: 'display:inline-flex;align-items:center;gap:4px;' }, 'שוליים פנימיים (מ״מ)');
-      mLab.appendChild(this.createTipQ('המרווח בצד השדרה של הספר הכרוך'));
-      mRow.appendChild(mLab);
-      const mIn = el('input', 'tok-input', { type: 'number', value: String(this.documentSettings.marginInsideMm), min: '5', max: '60' }) as HTMLInputElement;
-      mIn.addEventListener('change', () => {
-        const v = parseFloat(mIn.value);
-        if (Number.isFinite(v) && v >= 5) this.callbacks.onDocumentChange({ marginInsideMm: v });
-      });
-      mRow.appendChild(mIn);
-      container.appendChild(mRow);
+      this.appendDocumentSection(container, false);
     } else if (stepNum === 3) {
-      const sw = switchRow('הצג כותרת עליונה', Boolean(this.documentSettings.runningHeaderEnabled ?? true), (on) => {
+      const sw = switchRow('הצג כותרת עליונה', Boolean(this.documentSettings.runningHeaderEnabled ?? false), (on) => {
+        this.documentSettings.runningHeaderEnabled = on;
         this.callbacks.onDocumentChange({ runningHeaderEnabled: on } as Partial<DocumentSettings>);
         this.completedWizardSteps.add(3);
+        this.render();
       });
       container.appendChild(sw);
+      if (!this.documentSettings.runningHeaderEnabled) return;
 
       const rh = this.documentSettings.runningHeader ?? {
         rectoRule: 'CurrentSectionTitle' as const,
@@ -630,11 +608,12 @@ export class ContextualInspector {
         suppressFirstPage: true,
         separator: ' – ',
       };
-      const updateRh = (patch: Partial<NonNullable<DocumentSettings['runningHeader']>>) => {
-        this.callbacks.onDocumentChange({
-          runningHeader: { ...rh, ...patch },
-        } as Partial<DocumentSettings>);
+      const updateRh = (patch: Partial<NonNullable<DocumentSettings['runningHeader']>>, rerender = false) => {
+        const next = { ...rh, ...patch };
+        this.documentSettings.runningHeader = next;
+        this.callbacks.onDocumentChange({ runningHeader: next } as Partial<DocumentSettings>);
         this.completedWizardSteps.add(3);
+        if (rerender) this.render();
       };
 
       const ruleOptions = [
@@ -645,12 +624,13 @@ export class ContextualInspector {
         { value: 'LastMarkerOnPage', label: 'סימן/פרק אחרון בעמוד' },
         { value: 'Static', label: 'טקסט קבוע' },
       ];
+      container.appendChild(el('div', 'tok-inspector-sub', undefined, 'בעמוד השמאלי (אי-זוגי)'));
       container.appendChild(
         selectField(
           'כותרת עמוד ימני (Recto)',
           ruleOptions,
           rh.rectoRule,
-          (v) => updateRh({ rectoRule: v as NonNullable<DocumentSettings['runningHeader']>['rectoRule'] })
+          (v) => updateRh({ rectoRule: v as NonNullable<DocumentSettings['runningHeader']>['rectoRule'] }, true)
         )
       );
       if (rh.rectoRule === 'Static') {
@@ -663,12 +643,13 @@ export class ContextualInspector {
         container.appendChild(inp);
       }
 
+      container.appendChild(el('div', 'tok-inspector-sub', undefined, 'בעמוד הימני (זוגי)'));
       container.appendChild(
         selectField(
           'כותרת עמוד שמאלי (Verso)',
           ruleOptions,
           rh.versoRule,
-          (v) => updateRh({ versoRule: v as NonNullable<DocumentSettings['runningHeader']>['versoRule'] })
+          (v) => updateRh({ versoRule: v as NonNullable<DocumentSettings['runningHeader']>['versoRule'] }, true)
         )
       );
       if (rh.versoRule === 'Static') {
@@ -687,38 +668,16 @@ export class ContextualInspector {
         )
       );
     } else if (stepNum === 4) {
-      const fRow = el('div', 'tok-wiz-field-row');
-      const fLab = el('span', undefined, { style: 'display:inline-flex;align-items:center;gap:4px;' }, 'גודל גופן (pt)');
-      fLab.appendChild(this.createTipQ('גודל האותיות בגוף הטקסט. בספרי קודש מקובל 11–12.5 pt.'));
-      fRow.appendChild(fLab);
-      const fIn = el('input', 'tok-input', { type: 'number', value: String(this.typographySettings.fontSizePt), min: '7', max: '36', step: '0.5' }) as HTMLInputElement;
-      fIn.addEventListener('change', () => {
-        const v = parseFloat(fIn.value);
-        if (Number.isFinite(v) && v >= 7) {
-          this.callbacks.onTypographyChange({ fontSizePt: v });
-          this.completedWizardSteps.add(4);
-        }
-      });
-      fRow.appendChild(fIn);
-      container.appendChild(fRow);
+      this.appendTypographyCard(container);
+      this.appendAlignCard(container);
+      this.appendJustificationCard(container);
+      this.appendDropCapCard(container);
     } else if (stepNum === 5) {
-      container.appendChild(button('פתח עורך סגנונות מלא', {
-        className: 'tok-btn tok-btn-sm',
-        onClick: () => {
-          this.panelMode = 'settings';
-          this.activeTab = 'typography';
-          this.render();
-        }
-      }));
+      this.appendStyleTokenCard(container);
+      this.appendFlowBreakCard(container);
+      this.appendSectionDividerCard(container);
     } else if (stepNum === 6) {
-      container.appendChild(button('הגדרות הערות שוליים', {
-        className: 'tok-btn tok-btn-sm',
-        onClick: () => {
-          this.panelMode = 'settings';
-          this.activeTab = 'advanced';
-          this.render();
-        }
-      }));
+      this.appendMultiApparatusCard(container);
     } else if (stepNum === 7) {
       const tRow = el('div', 'tok-wiz-field-row');
       tRow.appendChild(el('label', undefined, undefined, 'שם הספר בשער'));
@@ -731,15 +690,26 @@ export class ContextualInspector {
       });
       tRow.appendChild(tIn);
       container.appendChild(tRow);
+
+      const aRow = el('div', 'tok-wiz-field-row');
+      aRow.appendChild(el('label', undefined, undefined, 'שם המחבר'));
+      const aIn = el('input', 'tok-input', { type: 'text', value: this.documentSettings.author ?? '' }) as HTMLInputElement;
+      aIn.addEventListener('change', () => {
+        this.documentSettings.author = aIn.value.trim();
+        this.callbacks.onDocumentChange({ author: aIn.value.trim() });
+      });
+      aRow.appendChild(aIn);
+      container.appendChild(aRow);
     } else if (stepNum === 8) {
-      container.appendChild(button('הגדרות מספור ותוכן עניינים', {
-        className: 'tok-btn tok-btn-sm',
-        onClick: () => {
-          this.panelMode = 'settings';
-          this.activeTab = 'numbering';
-          this.render();
-        }
-      }));
+      this.appendPageNumberingCard(container);
+      if (this.callbacks.onOpenTableOfContents) {
+        const tocCard = this.createCard('תוכן עניינים');
+        tocCard.appendChild(button('בניית תוכן עניינים', {
+          className: 'tok-btn tok-btn-block tok-btn-sm',
+          onClick: () => this.callbacks.onOpenTableOfContents?.()
+        }));
+        container.appendChild(tocCard);
+      }
     }
   }
 
@@ -975,8 +945,8 @@ export class ContextualInspector {
     c.appendChild(card);
   }
 
-  private appendDocumentSection(c: HTMLElement): void {
-    this.appendSacredWizardCard(c);
+  private appendDocumentSection(c: HTMLElement, withSacredWizard = true): void {
+    if (withSacredWizard) this.appendSacredWizardCard(c);
 
     // 1. Page size
     const sizeCard = this.createCard(t('inspPageSize'));
@@ -1302,8 +1272,16 @@ export class ContextualInspector {
   // Section 4: Typography, Drop Cap & 3-Tier Justification
   // =========================================================================
   private appendTypographySection(c: HTMLElement): void {
+    this.appendStyleTokenCard(c);
+    this.appendTypographyCard(c);
+    this.appendAlignCard(c);
+    this.appendSectionDividerCard(c);
+    this.appendFlowBreakCard(c);
+    this.appendJustificationCard(c);
+    this.appendDropCapCard(c);
+  }
 
-    // 1. Paragraph style & override sync
+  private appendStyleTokenCard(c: HTMLElement): void {
     const styleCard = this.createCard(t('inspStyleToken'));
     const tokenRow = el('div', 'tok-status-line');
     tokenRow.appendChild(el('span', undefined, { style: 'font-size:13px;font-weight:600;color:var(--tok-accent-text)' }, this.typographySettings.styleTokenName));
@@ -1322,13 +1300,10 @@ export class ContextualInspector {
       }
     }));
     c.appendChild(styleCard);
+  }
 
-    // 2. Font & Spacing
-    this.appendTypographyCard(c);
-
-    // 3. Alignment & Column Span
-    this.appendAlignCard(c);
-    this.appendSectionDividerCard(c);
+  /** Column span, page break before the paragraph, and column-end rule. */
+  private appendFlowBreakCard(c: HTMLElement): void {
     const spanCard = this.createCard(t('inspColumnsTitle'));
     spanCard.appendChild(switchRow(t('inspSpanAllColumns'), this.typographySettings.columnSpan === 'SpanAllColumns', (v) => {
       const span = v ? 'SpanAllColumns' : 'SingleColumn';
@@ -1351,8 +1326,9 @@ export class ContextualInspector {
       this.callbacks.onTypographyChange({ mayEndColumn: v });
     }, { focusKey: 'may-end-column' }));
     c.appendChild(spanCard);
+  }
 
-    // 4. Three-tier Hebrew justification
+  private appendJustificationCard(c: HTMLElement): void {
     const j = this.typographySettings.justification;
     const justCard = this.createCard(t('inspJustify3'));
     justCard.appendChild(el('div', 'tok-inspector-sub', undefined, t('inspTier1')));
@@ -1397,9 +1373,6 @@ export class ContextualInspector {
       this.callbacks.onTypographyChange({ justification: j });
     }));
     c.appendChild(justCard);
-
-    // 5. Drop Cap ("אות פתיח / מילת פתיחה")
-    this.appendDropCapCard(c);
   }
 
   private appendDropCapCard(c: HTMLElement): void {

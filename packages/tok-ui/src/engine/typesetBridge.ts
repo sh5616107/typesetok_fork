@@ -168,6 +168,34 @@ export interface PageLayoutBox {
   images?: PlacedImageBox[];
   ornaments?: PlacedOrnamentBox[];
   diagnostics?: LayoutDiagnostic[];
+  running_header?: RunningHeaderBox | null;
+}
+
+/** Resolved running header of a page (engine `RunningHeaderBox`). Coordinates in pt, top-down. */
+export interface RunningHeaderBox {
+  text: string;
+  folio_text: string;
+  is_recto: boolean;
+  suppressed: boolean;
+  height_pt: number;
+  baseline_y?: number;
+  left_x?: number;
+  right_x?: number;
+  font_size_pt?: number;
+  font_family?: string;
+}
+
+function renderRunningHeaderHtml(rh: RunningHeaderBox | null | undefined, pageWidth: number): string {
+  if (!rh || rh.suppressed || !rh.text || !rh.text.trim()) return '';
+  const size = rh.font_size_pt && rh.font_size_pt > 0 ? rh.font_size_pt : 10;
+  const left = rh.left_x ?? 0;
+  const right = rh.right_x && rh.right_x > left ? rh.right_x : pageWidth;
+  const baseline = rh.baseline_y && rh.baseline_y > 0 ? rh.baseline_y : size * 2;
+  const boxH = size * 1.3;
+  const top = baseline - size * 1.0;
+  const font = formatEngineFont(rh.font_family || undefined, true);
+  const text = escapeHtml(rh.text.replace(/\u2028/g, ' ').trim());
+  return `<div class="tok-running-header" data-recto="${rh.is_recto ? '1' : '0'}" style="position: absolute; left: ${left.toFixed(2)}pt; top: ${top.toFixed(2)}pt; width: ${(right - left).toFixed(2)}pt; height: ${boxH.toFixed(2)}pt; line-height: ${boxH.toFixed(2)}pt; font-family: ${font.fontFamily}; font-size: ${size.toFixed(2)}pt; text-align: center; direction: rtl; white-space: nowrap; overflow: hidden; color: #000; pointer-events: none;">${text}</div>`;
 }
 
 /**
@@ -526,6 +554,7 @@ const BUILTIN_ORNAMENT_SVGS: Record<string, string> = {
         ${columnRulesHtml}
         ${imagesHtml}
         ${ornamentsHtml}
+        ${renderRunningHeaderHtml(pageBox.running_header, pageWidth)}
         ${framesHtml}
       </div>
     `;

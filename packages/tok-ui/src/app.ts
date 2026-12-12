@@ -818,6 +818,7 @@ export class TypesetOkApp {
       onOpenSettings: () => this.settingsModal.show(),
       onOpenWhatsNew: () => this.openWhatsNew(),
       onPanelModeChange: (mode) => this.applyGuidedModeVisibility(mode),
+      onOpenTableOfContents: () => this.tocModal.show(),
       onMultiFlowAnchorsChange: (anchors) => {
         this.documentState.multiFlowAnchors = anchors;
         this.setDirty(true);
