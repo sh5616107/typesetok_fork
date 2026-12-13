@@ -1750,6 +1750,17 @@ export class ContextualInspector {
         this.render();
       }
     }));
+    if (this.footnoteApparatuses.length > 0) {
+      appCard.appendChild(button('חזרה למדור הערות אחד', {
+        className: 'tok-btn tok-btn-block tok-btn-sm tok-btn-secondary',
+        attrs: { 'data-action': 'disable-multi-apparatus', style: 'margin-top:6px;' },
+        onClick: () => {
+          this.footnoteApparatuses = [];
+          this.callbacks.onFootnoteApparatusesChange?.([]);
+          this.render();
+        }
+      }));
+    }
 
     for (const app of this.footnoteApparatuses) {
       const item = el('div', 'tok-apparatus-row', {

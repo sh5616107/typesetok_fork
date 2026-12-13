@@ -830,6 +830,15 @@ export class TypesetOkApp {
         this.scheduleRepaginate();
       },
       onFootnoteApparatusesChange: (apparatuses) => {
+        // A section that is switched off leaves no empty flow behind; an empty flow
+        // that is no longer an apparatus would be laid out as body text.
+        for (const prev of this.documentState.footnoteApparatuses || []) {
+          const flow = this.documentState.flows[prev.id];
+          const kept = apparatuses.some((a) => a.id === prev.id);
+          if (!kept && prev.id !== 'notes' && flow && flow.every((p) => !p.text.trim())) {
+            delete this.documentState.flows[prev.id];
+          }
+        }
         this.documentState.footnoteApparatuses = apparatuses;
         for (const app of apparatuses) {
           if (!this.documentState.flows[app.id]) {
