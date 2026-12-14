@@ -166,6 +166,8 @@ pub struct TableBlock {
     pub merges: Vec<TableCellMerge>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub repeat_header: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub allow_row_split: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -188,6 +190,37 @@ pub struct OrnamentRef {
     pub color: Option<crate::styles::Color>,
     #[serde(default)]
     pub placement: OrnamentPlacement,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ListKind {
+    #[default]
+    Bullet,
+    Decimal,
+    HebrewLetters,
+    HebrewGematria,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ListMetadata {
+    pub kind: ListKind,
+    #[serde(default)]
+    pub level: u8,
+    #[serde(default = "default_one_usize")]
+    pub item_index: usize,
+    #[serde(default = "default_list_indent_pt")]
+    pub indent_pt: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_bullet: Option<String>,
+}
+
+fn default_one_usize() -> usize {
+    1
+}
+
+fn default_list_indent_pt() -> f32 {
+    18.0
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -218,6 +251,14 @@ pub struct ParagraphNode {
     pub inline_notes: Vec<crate::notes::InlineNote>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sidenotes: Vec<crate::notes::Sidenote>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub list: Option<ListMetadata>,
+    /// Non-destructive Track Changes revision marks (Schema v2.0.0).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub revisions: Vec<crate::revisions::RevisionMark>,
+    /// Editorial side comments anchored to this paragraph (Schema v2.0.0).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub comments: Vec<crate::revisions::EditorComment>,
 }
 
 impl ParagraphNode {
@@ -239,6 +280,9 @@ impl ParagraphNode {
             ornament: None,
             inline_notes: Vec::new(),
             sidenotes: Vec::new(),
+            list: None,
+            revisions: Vec::new(),
+            comments: Vec::new(),
         }
     }
 
@@ -427,6 +471,36 @@ impl ParagraphNode {
     pub fn rope(&self) -> Rope {
         Rope::from_str(&self.text)
     }
+
+    /// Returns the number of Unicode scalar values in `self.text`.
+    pub fn char_len(&self) -> usize {
+        self.text.chars().count()
+    }
+
+    /// Edits `self.text` using `ropey::Rope` at character offsets.
+    pub fn edit_text_rope(&mut self, char_offset: usize, delete_chars: usize, insert_text: &str) {
+        let mut rope = Rope::from_str(&self.text);
+        let len = rope.len_chars();
+        let start = char_offset.min(len);
+        let end = start.saturating_add(delete_chars).min(len);
+        if start < end {
+            rope.remove(start..end);
+        }
+        if !insert_text.is_empty() {
+            rope.insert(start, insert_text);
+        }
+        self.text = rope.to_string();
+    }
+}
+
+/// Non-serialized O(1) paragraph lookup index inside a [`Flow`].
+#[derive(Debug, Clone, Default)]
+pub struct ParagraphIdIndex(pub std::collections::HashMap<NodeId, usize>);
+
+impl PartialEq for ParagraphIdIndex {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -438,6 +512,8 @@ pub struct Flow {
     pub width_ratio: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placement_role: Option<String>,
+    #[serde(skip, default)]
+    pub id_index: ParagraphIdIndex,
 }
 
 impl Flow {
@@ -448,6 +524,7 @@ impl Flow {
             paragraphs: Vec::new(),
             width_ratio: None,
             placement_role: None,
+            id_index: ParagraphIdIndex::default(),
         }
     }
 
@@ -461,15 +538,48 @@ impl Flow {
         self
     }
 
+    pub fn rebuild_index(&mut self) {
+        self.id_index.0.clear();
+        self.id_index.0.reserve(self.paragraphs.len());
+        for (idx, p) in self.paragraphs.iter().enumerate() {
+            self.id_index.0.insert(p.id, idx);
+        }
+    }
+
+    pub fn find_paragraph_fast(&self, id: NodeId) -> Option<&ParagraphNode> {
+        if let Some(&idx) = self.id_index.0.get(&id) {
+            if let Some(p) = self.paragraphs.get(idx) {
+                if p.id == id {
+                    return Some(p);
+                }
+            }
+        }
+        self.paragraphs.iter().find(|p| p.id == id)
+    }
+
+    pub fn find_paragraph_mut_fast(&mut self, id: NodeId) -> Option<&mut ParagraphNode> {
+        if let Some(&idx) = self.id_index.0.get(&id) {
+            if self.paragraphs.get(idx).is_some_and(|p| p.id == id) {
+                return self.paragraphs.get_mut(idx);
+            }
+        }
+        self.paragraphs.iter_mut().find(|p| p.id == id)
+    }
+
     pub fn add_paragraph(&mut self, p: ParagraphNode) {
+        let pid = p.id;
         if self.paragraphs.is_sorted_by(|a, b| a.index <= b.index) {
-            // O(n) insertion after any paragraphs with an equal index
-            // (same placement as push + stable sort).
             let pos = self.paragraphs.partition_point(|q| q.index <= p.index);
             self.paragraphs.insert(pos, p);
+            if pos + 1 == self.paragraphs.len() {
+                self.id_index.0.insert(pid, pos);
+            } else {
+                self.rebuild_index();
+            }
         } else {
             self.paragraphs.push(p);
             self.paragraphs.sort_by(|a, b| a.index.cmp(&b.index));
+            self.rebuild_index();
         }
     }
 }
@@ -516,6 +626,9 @@ pub struct SectionNode {
     /// Optional master page ID assigned to this section.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub master_page_id: Option<String>,
+    /// Linked text frame DAG nodes for threaded free-form frames (Schema v2.0.0).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub frame_graph: Vec<crate::frame_graph::LinkedFrameNode>,
 }
 
 impl SectionNode {
@@ -539,6 +652,7 @@ impl SectionNode {
             sidenote_config: None,
             running_header: None,
             master_page_id: None,
+            frame_graph: Vec::new(),
         }
     }
 
@@ -660,6 +774,158 @@ impl Default for DocumentMetadata {
     }
 }
 
+/// Typed view over typography-related flags stored in `DocumentMetadata::document_settings`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DocumentTypographySettings {
+    pub optical_margin_enabled: bool,
+    pub masoretic_typography: bool,
+    pub masoretic_contextual_alternates: bool,
+    pub masoretic_rare_cantillation: bool,
+    pub masoretic_poetic_emet: bool,
+    pub masoretic_inverted_nun: bool,
+    pub sidenote_margin_side: crate::notes::SidenoteMarginSide,
+    pub hyphenation_policy: crate::styles::HyphenationPolicy,
+}
+
+impl Default for DocumentTypographySettings {
+    fn default() -> Self {
+        Self {
+            optical_margin_enabled: true,
+            masoretic_typography: true,
+            masoretic_contextual_alternates: true,
+            masoretic_rare_cantillation: true,
+            masoretic_poetic_emet: false,
+            masoretic_inverted_nun: true,
+            sidenote_margin_side: crate::notes::SidenoteMarginSide::Outer,
+            hyphenation_policy: crate::styles::HyphenationPolicy::Off,
+        }
+    }
+}
+
+impl DocumentMetadata {
+    /// Extracts typed typography settings from `document_settings` JSON with defaults.
+    pub fn typography_settings(&self) -> DocumentTypographySettings {
+        let mut out = DocumentTypographySettings::default();
+        let Some(ref settings) = self.document_settings else {
+            return out;
+        };
+        if let Some(v) = settings
+            .get("opticalMarginEnabled")
+            .or_else(|| settings.get("optical_margin_enabled"))
+            .and_then(|v| v.as_bool())
+        {
+            out.optical_margin_enabled = v;
+        }
+        if let Some(v) = settings
+            .get("masoreticTypography")
+            .or_else(|| settings.get("masoretic_typography"))
+            .and_then(|v| v.as_bool())
+        {
+            out.masoretic_typography = v;
+        }
+        if let Some(m) = settings.get("masoreticOptions") {
+            if let Some(v) = m.get("contextualAlternates").and_then(|x| x.as_bool()) {
+                out.masoretic_contextual_alternates = v;
+            }
+            if let Some(v) = m.get("rareCantillation").and_then(|x| x.as_bool()) {
+                out.masoretic_rare_cantillation = v;
+            }
+            if let Some(v) = m.get("poeticAccentsEmet").and_then(|x| x.as_bool()) {
+                out.masoretic_poetic_emet = v;
+            }
+            if let Some(v) = m.get("invertedNun").and_then(|x| x.as_bool()) {
+                out.masoretic_inverted_nun = v;
+            }
+        }
+        if let Some(side) = settings
+            .get("sidenoteMarginSide")
+            .or_else(|| settings.get("sidenote_margin_side"))
+            .and_then(|v| v.as_str())
+        {
+            out.sidenote_margin_side = match side.to_ascii_lowercase().as_str() {
+                "spine" | "inner" => crate::notes::SidenoteMarginSide::Inner,
+                "right" => crate::notes::SidenoteMarginSide::Right,
+                "left" => crate::notes::SidenoteMarginSide::Left,
+                _ => crate::notes::SidenoteMarginSide::Outer,
+            };
+        }
+        if let Some(pol) = settings
+            .get("hyphenationPolicy")
+            .or_else(|| settings.get("hyphenation_policy"))
+            .and_then(|v| v.as_str())
+        {
+            out.hyphenation_policy = match pol.to_ascii_lowercase().as_str() {
+                "maqaf" | "maqaf_only" => crate::styles::HyphenationPolicy::MaqafOnly,
+                "morphological" | "morphological_syllabic" => {
+                    crate::styles::HyphenationPolicy::MorphologicalSyllabic
+                }
+                _ => crate::styles::HyphenationPolicy::Off,
+            };
+        }
+        out
+    }
+
+    /// Extracts Hebrew 3-tier justification parameters from `document_settings["justification"]`.
+    pub fn justification_settings(&self) -> (f32, f32, bool, f32, f32, Option<Vec<char>>) {
+        let mut min_space = 0.80_f32;
+        let mut max_space = 1.30_f32;
+        let mut allow_stretch = true;
+        let mut max_stretch = 0.15_f32;
+        let mut max_tracking_em = 0.02_f32;
+        let mut letters: Option<Vec<char>> = None;
+
+        if let Some(j) = self
+            .document_settings
+            .as_ref()
+            .and_then(|s| s.get("justification"))
+        {
+            if let Some(v) = j.get("tier1WordSpacingMin").and_then(|x| x.as_f64()) {
+                min_space = (v as f32 / 100.0).clamp(0.4, 1.0);
+            }
+            if let Some(v) = j.get("tier1WordSpacingMax").and_then(|x| x.as_f64()) {
+                max_space = (v as f32 / 100.0).clamp(1.0, 2.5);
+            }
+            if let Some(v) = j.get("tier2OheltaremEnabled").and_then(|x| x.as_bool()) {
+                allow_stretch = v;
+            }
+            if let Some(v) = j.get("tier2MaxStretchPercent").and_then(|x| x.as_f64()) {
+                max_stretch = (v as f32 / 100.0).clamp(0.0, 0.5);
+            } else if let Some(v) = j.get("tier2OheltaremMaxStretch").and_then(|x| x.as_f64()) {
+                // UI expresses total width percentage (100..180, e.g. 120 = +20% stretch)
+                let delta = if v >= 100.0 { v - 100.0 } else { v };
+                max_stretch = (delta as f32 / 100.0).clamp(0.0, 0.8);
+            }
+            if let Some(v) = j
+                .get("tier3MicroTrackingMax")
+                .or_else(|| j.get("tier3MicroTrackingRange"))
+                .and_then(|x| x.as_f64())
+            {
+                max_tracking_em = (v as f32 / 100.0).clamp(0.0, 0.2);
+            }
+            if let Some(arr) = j
+                .get("tier2Letters")
+                .or_else(|| j.get("tier2OheltaremLetters"))
+                .and_then(|x| x.as_array())
+            {
+                let parsed: Vec<char> = arr
+                    .iter()
+                    .filter_map(|v| v.as_str())
+                    .filter_map(|s| s.chars().next())
+                    .collect();
+                letters = Some(parsed);
+            }
+        }
+        (
+            min_space,
+            max_space,
+            allow_stretch,
+            max_stretch,
+            max_tracking_em,
+            letters,
+        )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DocumentRoot {
     pub id: NodeId,
@@ -685,6 +951,10 @@ pub struct DocumentRoot {
     pub multi_flow_anchors: Option<crate::multi_flow_anchor::MultiFlowAnchorMap>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub master_pages: Vec<crate::master_page::MasterPage>,
+    #[serde(default)]
+    pub track_changes_enabled: bool,
+    #[serde(default)]
+    pub track_changes_view: crate::revisions::TrackChangesViewMode,
 }
 
 impl DocumentRoot {
@@ -707,6 +977,8 @@ impl DocumentRoot {
             dependency_tracker: None,
             multi_flow_anchors: None,
             master_pages: crate::master_page::default_master_pages(),
+            track_changes_enabled: false,
+            track_changes_view: crate::revisions::TrackChangesViewMode::Final,
         };
 
         // Add a default first section
@@ -906,10 +1178,8 @@ impl DocumentRoot {
     pub fn find_paragraph(&self, id: NodeId) -> Option<&ParagraphNode> {
         for sec in &self.sections {
             for flow in &sec.flows {
-                for p in &flow.paragraphs {
-                    if p.id == id {
-                        return Some(p);
-                    }
+                if let Some(p) = flow.find_paragraph_fast(id) {
+                    return Some(p);
                 }
             }
         }
@@ -919,10 +1189,8 @@ impl DocumentRoot {
     pub fn find_paragraph_mut(&mut self, id: NodeId) -> Option<&mut ParagraphNode> {
         for sec in &mut self.sections {
             for flow in &mut sec.flows {
-                for p in &mut flow.paragraphs {
-                    if p.id == id {
-                        return Some(p);
-                    }
+                if let Some(p) = flow.find_paragraph_mut_fast(id) {
+                    return Some(p);
                 }
             }
         }
@@ -962,6 +1230,11 @@ impl DocumentModel {
 
     pub fn root(&self) -> &DocumentRoot {
         &self.root
+    }
+
+    /// Copy-on-Write mutable access to the underlying `DocumentRoot`.
+    pub fn root_mut(&mut self) -> &mut DocumentRoot {
+        Arc::make_mut(&mut self.root)
     }
 }
 

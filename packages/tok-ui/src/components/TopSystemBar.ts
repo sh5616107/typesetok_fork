@@ -3,7 +3,7 @@ import { t, i18n } from '../i18n';
 import { el, icon, iconButton, kbd, button, appIcon } from '../ui';
 import { getHostBridge } from '../platform/hostBridge.js';
 
-export type WorkspaceMode = 'writing' | 'normal' | 'typesetting';
+export type WorkspaceMode = 'writing' | 'typesetting';
 
 export interface TopSystemBarCallbacks {
   onMenuAction: (action: string, data?: unknown) => void;
@@ -21,7 +21,10 @@ export interface TopSystemBarCallbacks {
   onRenameDocument?: (newTitle: string) => void;
 }
 
-type MenuItem = { type: 'separator' } | { labelKey: string; shortcut?: string; action: string };
+type MenuItem =
+  | { type: 'separator' }
+  | { labelKey: string; shortcut?: string; action: string }
+  | { labelKey?: string; labelHe: string; labelEn: string; children: Array<{ labelKey: string; shortcut?: string; action: string }> };
 
 // Only shortcuts that are actually bound (Electron menu accelerators) are shown.
 const MENU_ITEMS: MenuItem[] = [
@@ -33,29 +36,46 @@ const MENU_ITEMS: MenuItem[] = [
   { labelKey: 'menuSave', shortcut: 'Ctrl+S', action: 'save-document' },
   { labelKey: 'menuSaveAs', shortcut: 'Ctrl+Shift+S', action: 'save-as' },
   { labelKey: 'menuRenameDocument', shortcut: 'F2', action: 'rename-document' },
+  { labelKey: 'menuCloseDocument', shortcut: 'Ctrl+W', action: 'close-document' },
   { type: 'separator' },
-  { labelKey: 'menuTextCleanup', shortcut: 'Ctrl+Shift+C', action: 'open-text-cleanup' },
-  { labelKey: 'menuNakdan', action: 'open-nakdan' },
-  { labelKey: 'menuTranslate', action: 'open-translate' },
-  { labelKey: 'menuToc', action: 'open-toc' },
-  { labelKey: 'menuTorahIndex', action: 'open-torah-index' },
-  { labelKey: 'menuOtzariaVerify', action: 'open-otzaria-verify' },
-  { labelKey: 'menuMasterPages', action: 'open-master-pages' },
-  { labelKey: 'menuImageProperties', action: 'open-image-properties' },
-  { labelKey: 'menuTableEditor', action: 'open-table-editor' },
-  { labelKey: 'menuVisualDiff', action: 'open-visual-diff' },
-  { labelKey: 'menuOfflineOcr', action: 'open-offline-ocr' },
-  { labelKey: 'menuCommunityStore', action: 'open-community-store' },
-  { labelKey: 'menuNormalizeNiqqud', action: 'normalize-hebrew' },
-  { labelKey: 'menuShieldDivineNames', action: 'shield-divine-names' },
-  { labelKey: 'menuRecalcGematria', action: 'recalculate-gematria' },
+  {
+    labelHe: 'עיבוד ותיקון טקסט',
+    labelEn: 'Text & Proofing',
+    children: [
+      { labelKey: 'menuTextCleanup', shortcut: 'Ctrl+Shift+C', action: 'open-text-cleanup' },
+      { labelKey: 'menuNakdan', action: 'open-nakdan' },
+      { labelKey: 'menuTranslate', action: 'open-translate' },
+      { labelKey: 'menuNormalizeNiqqud', action: 'normalize-hebrew' },
+      { labelKey: 'menuShieldDivineNames', action: 'shield-divine-names' },
+      { labelKey: 'menuRecalcGematria', action: 'recalculate-gematria' }
+    ]
+  },
+  {
+    labelHe: 'מבנה ספר ושערים',
+    labelEn: 'Book Structure',
+    children: [
+      { labelKey: 'menuMasterPages', action: 'open-master-pages' },
+      { labelKey: 'menuCharacterStyles', action: 'open-character-styles' },
+      { labelKey: 'menuToc', action: 'open-toc' },
+      { labelKey: 'menuTorahIndex', action: 'open-torah-index' },
+      { labelKey: 'menuImageProperties', action: 'open-image-properties' },
+      { labelKey: 'menuTableEditor', action: 'open-table-editor' }
+    ]
+  },
+  {
+    labelHe: 'כלים מתקדמים',
+    labelEn: 'Advanced Tools',
+    children: [
+      { labelKey: 'menuOtzariaVerify', action: 'open-otzaria-verify' },
+      { labelKey: 'menuVisualDiff', action: 'open-visual-diff' },
+      { labelKey: 'menuOfflineOcr', action: 'open-offline-ocr' },
+      { labelKey: 'menuCommunityStore', action: 'open-community-store' },
+      { labelKey: 'menuWhatsNew', action: 'open-whats-new' }
+    ]
+  },
   { type: 'separator' },
   { labelKey: 'menuExportPdf', shortcut: 'Ctrl+E', action: 'export-pdf' },
   { labelKey: 'menuExportEpub3', action: 'export-epub3' },
-  { type: 'separator' },
-  { labelKey: 'sidebarSettings', shortcut: 'Ctrl+,', action: 'open-settings' },
-  { labelKey: 'menuWhatsNew', action: 'open-whats-new' },
-  { labelKey: 'sidebarAbout', action: 'open-about' },
   { type: 'separator' },
   { labelKey: 'menuExit', shortcut: 'Ctrl+Q', action: 'quit-app' }
 ];
@@ -69,11 +89,13 @@ const MENU_ITEMS: MenuItem[] = [
 export class TopSystemBar {
   public element: HTMLElement;
   private currentMode: ViewMode = 'canvas';
-  private workspaceMode: WorkspaceMode = 'normal';
+  private workspaceMode: WorkspaceMode = 'typesetting';
   private callbacks: TopSystemBarCallbacks;
   private activeDropdown: HTMLElement | null = null;
+  private activeSubmenu: HTMLElement | null = null;
   private activeAnchor: HTMLElement | null = null;
   private documentTitle = '';
+  private hasOpenDocument = false;
   private isDirty = false;
   private pageLabel = '';
   private pageLabelEl: HTMLElement | null = null;
@@ -104,9 +126,21 @@ export class TopSystemBar {
     });
   }
 
+  public setHasOpenDocument(hasDoc: boolean): void {
+    if (this.hasOpenDocument === hasDoc) return;
+    this.hasOpenDocument = hasDoc;
+    if (!hasDoc) {
+      this.documentTitle = '';
+      this.pageLabel = '';
+      this.isDirty = false;
+    }
+    this.render();
+  }
+
   public setDocumentTitle(title: string, isDirty: boolean = false): void {
     this.documentTitle = title;
     this.isDirty = isDirty;
+    if (title) this.hasOpenDocument = true;
     this.render();
   }
 
@@ -116,20 +150,26 @@ export class TopSystemBar {
     const nameEl = this.element.querySelector('.tok-doc-title-name');
     if (nameEl && this.documentTitle) {
       const cleanTitle = this.documentTitle.replace(/\.tok$/i, '');
-      nameEl.textContent = isDirty ? `• ${cleanTitle}` : cleanTitle;
+      nameEl.textContent = cleanTitle;
     }
     if (this.saveBadgeEl) {
-      this.saveBadgeEl.textContent = isDirty ? 'לא נשמר' : 'נשמר';
+      this.saveBadgeEl.textContent = isDirty ? t('topBarUnsaved') : t('topBarSaved');
+      this.saveBadgeEl.title = isDirty ? t('topBarUnsaved') : t('topBarSaved');
       this.saveBadgeEl.classList.toggle('is-dirty', isDirty);
     }
   }
 
   public setWorkspaceMode(mode: WorkspaceMode): void {
     this.workspaceMode = mode;
+    const isSplit = this.currentMode === 'split';
     this.element.querySelectorAll<HTMLButtonElement>('[data-workspace-mode]').forEach((b) => {
-      const on = b.dataset.workspaceMode === mode;
+      const on = !isSplit && b.dataset.workspaceMode === mode;
       b.setAttribute('aria-pressed', String(on));
     });
+    const splitBtn = this.element.querySelector<HTMLButtonElement>('[data-view-split]');
+    if (splitBtn) {
+      splitBtn.setAttribute('aria-pressed', String(isSplit));
+    }
   }
 
   /** Current page shown next to the document name (e.g. "דף ב׳ ע״ב"). */
@@ -138,11 +178,15 @@ export class TopSystemBar {
     if (this.pageLabelEl) {
       this.pageLabelEl.textContent = label;
       this.pageLabelEl.hidden = !label;
+      const sep = this.pageLabelEl.previousElementSibling as HTMLElement | null;
+      if (sep?.classList.contains('tok-doc-title-sep')) sep.hidden = !label;
     }
   }
 
   public setViewMode(mode: ViewMode): void {
     this.currentMode = mode;
+    const wsMode: WorkspaceMode = mode === 'story' ? 'writing' : 'typesetting';
+    this.setWorkspaceMode(wsMode);
     this.element.querySelectorAll<HTMLButtonElement>('[data-view]').forEach((b) => {
       const on = b.dataset.view === mode;
       b.setAttribute('aria-pressed', String(on));
@@ -165,6 +209,7 @@ export class TopSystemBar {
   }
 
   public startRenaming(): void {
+    if (!this.hasOpenDocument && !this.documentTitle) return;
     const titleEl = this.element.querySelector<HTMLElement>('.tok-doc-title-name');
     if (!titleEl || titleEl.querySelector('input')) return;
 
@@ -282,29 +327,42 @@ export class TopSystemBar {
     start.appendChild(menuBtn);
 
     const wsModes: { id: WorkspaceMode; label: string }[] = [
-      { id: 'writing', label: 'כתיבה' },
-      { id: 'normal', label: 'רגיל' },
-      { id: 'typesetting', label: 'עימוד' }
+      { id: 'writing', label: t('wsModeWriting') },
+      { id: 'typesetting', label: t('wsModeTypesetting') }
     ];
-    const wsGroup = el('div', 'tok-seg tok-seg-compact', { role: 'group', 'aria-label': 'מצב עבודה (F6)', 'data-tour': 'workspace-modes' });
+    const wsGroup = el('div', 'tok-seg tok-seg-compact', { role: 'group', 'aria-label': t('wsModeGroupLabel'), 'data-tour': 'workspace-modes' });
     for (const wm of wsModes) {
       const wb = el('button', 'tok-seg-btn', {
         type: 'button',
-        'aria-pressed': String(this.workspaceMode === wm.id),
+        'aria-pressed': String(this.currentMode !== 'split' && this.workspaceMode === wm.id),
         'data-workspace-mode': wm.id,
         'aria-keyshortcuts': 'F6',
         title: `${wm.label} (F6)`
       }, wm.label);
       wb.addEventListener('click', () => {
-        if (this.workspaceMode === wm.id) return;
-        this.workspaceMode = wm.id;
-        wsGroup.querySelectorAll('button').forEach((btn) => {
-          btn.setAttribute('aria-pressed', String(btn.getAttribute('data-workspace-mode') === wm.id));
-        });
+        if (this.currentMode === 'split') {
+          const next: ViewMode = wm.id === 'writing' ? 'story' : 'canvas';
+          this.setViewMode(next);
+          this.callbacks.onViewModeChange(next);
+          return;
+        }
+        this.setWorkspaceMode(wm.id);
         this.callbacks.onWorkspaceModeChange?.(wm.id);
       });
       wsGroup.appendChild(wb);
     }
+    const splitBtn = el('button', 'tok-seg-btn', {
+      type: 'button',
+      'aria-pressed': String(this.currentMode === 'split'),
+      'data-view-split': 'true',
+      title: t('wsModeSplitTitle')
+    }, t('wsModeSplit'));
+    splitBtn.addEventListener('click', () => {
+      const next: ViewMode = this.currentMode === 'split' ? (this.workspaceMode === 'writing' ? 'story' : 'canvas') : 'split';
+      this.setViewMode(next);
+      this.callbacks.onViewModeChange(next);
+    });
+    wsGroup.appendChild(splitBtn);
     start.appendChild(wsGroup);
 
     const search = el('button', 'tok-search-pill', { type: 'button', 'data-tour': 'command-palette', 'aria-keyshortcuts': 'Control+K' });
@@ -333,39 +391,64 @@ export class TopSystemBar {
     // ---- Center: Document Title + Save Badge + Page Label ----
     const center = el('div', 'tok-top-center');
 
-    const cleanTitle = (this.documentTitle || 'ללא שם').replace(/\.tok$/i, '');
+    const hasDoc = this.hasOpenDocument || Boolean(this.documentTitle);
+    const cleanTitle = hasDoc ? (this.documentTitle || 'ללא שם').replace(/\.tok$/i, '') : t('topBarNoDocument');
 
-    const titleSpan = el('span', 'tok-doc-title-name', {
+    const titleSpan = el('span', 'tok-doc-title-name', hasDoc ? {
       tabindex: '0',
       role: 'button',
       title: t('renameDocumentTooltip'),
       style: 'cursor: pointer; border-radius: 3px; padding: 1px 4px;'
-    }, this.isDirty ? `• ${cleanTitle}` : cleanTitle);
-    titleSpan.addEventListener('dblclick', (e) => {
-      e.stopPropagation();
-      this.startRenaming();
-    });
-    titleSpan.addEventListener('keydown', (e) => {
-      if (e.key === 'F2' || e.key === 'Enter') {
-        e.preventDefault();
+    } : {
+      style: 'opacity: 0.65; padding: 1px 4px;'
+    }, cleanTitle);
+    if (hasDoc) {
+      titleSpan.addEventListener('dblclick', (e) => {
+        e.stopPropagation();
         this.startRenaming();
-      }
-    });
+      });
+      titleSpan.addEventListener('keydown', (e) => {
+        if (e.key === 'F2' || e.key === 'Enter') {
+          e.preventDefault();
+          this.startRenaming();
+        }
+      });
+    }
     center.appendChild(titleSpan);
 
-    this.saveBadgeEl = el('span', `tok-save-badge${this.isDirty ? ' is-dirty' : ''}`, {
-      title: this.isDirty ? 'יש שינויים שלא נשמרו' : 'כל השינויים נשמרו'
-    }, this.isDirty ? 'לא נשמר' : 'נשמר');
-    center.appendChild(this.saveBadgeEl);
-
-    if (this.pageLabel) {
-      const pageSep = el('span', 'tok-doc-title-sep', { 'aria-hidden': 'true' }, ' / ');
-      center.appendChild(pageSep);
-      this.pageLabelEl = el('span', 'tok-doc-title-page', undefined, this.pageLabel);
-      center.appendChild(this.pageLabelEl);
+    if (hasDoc) {
+      this.saveBadgeEl = el('span', `tok-save-badge${this.isDirty ? ' is-dirty' : ''}`, {
+        title: this.isDirty ? t('topBarUnsaved') : t('topBarSaved')
+      }, this.isDirty ? t('topBarUnsaved') : t('topBarSaved'));
+      center.appendChild(this.saveBadgeEl);
+    } else {
+      this.saveBadgeEl = null;
     }
 
+    const pageSep = el('span', 'tok-doc-title-sep', { 'aria-hidden': 'true' }, ' / ');
+    pageSep.hidden = !(hasDoc && this.pageLabel);
+    center.appendChild(pageSep);
+    this.pageLabelEl = el('span', 'tok-doc-title-page', undefined, hasDoc ? this.pageLabel : '');
+    this.pageLabelEl.hidden = !(hasDoc && this.pageLabel);
+    center.appendChild(this.pageLabelEl);
+
     toolbar.appendChild(center);
+
+    const end = el('div', 'tok-top-side');
+    if (this.hasOpenDocument && this.callbacks.onExportPdf) {
+      end.appendChild(button(t('menuExportPdf'), {
+        className: 'tok-btn tok-btn-primary tok-btn-sm',
+        icon: 'export',
+        attrs: {
+          title: `${t('menuExportPdf')} (Ctrl+E)`,
+          'aria-keyshortcuts': 'Control+E',
+          'data-tour': 'export-top'
+        },
+        onClick: () => this.callbacks.onExportPdf?.()
+      }));
+    }
+    toolbar.appendChild(end);
+
     this.element.appendChild(toolbar);
   }
 
@@ -407,15 +490,97 @@ export class TopSystemBar {
     }
 
     const rows: HTMLButtonElement[] = [];
+    let activeSubOwner: HTMLElement | null = null;
+    const closeSubmenu = () => {
+      if (this.activeSubmenu) {
+        this.activeSubmenu.remove();
+        this.activeSubmenu = null;
+      }
+      if (activeSubOwner) {
+        activeSubOwner.setAttribute('aria-expanded', 'false');
+        activeSubOwner = null;
+      }
+    };
+    const isRtl = i18n.getDirection() === 'rtl';
+    const isHe = i18n.getLanguage() === 'he';
+
     for (const item of MENU_ITEMS) {
       if ('type' in item) {
         dropdown.appendChild(el('div', 'tok-quick-menu-sep', { role: 'separator' }));
         continue;
       }
+      if ('children' in item) {
+        const subWrap = el('div', undefined, { style: 'position:relative;' });
+        const row = el('button', 'tok-quick-menu-item', {
+          type: 'button',
+          role: 'menuitem',
+          'aria-haspopup': 'menu',
+          'aria-expanded': 'false',
+          tabindex: '-1'
+        });
+        row.appendChild(el('span', undefined, undefined, isHe ? item.labelHe : item.labelEn));
+        row.appendChild(el('span', undefined, { style: 'font-size:11px;opacity:0.7;' }, isRtl ? '‹' : '›'));
+
+        const openSub = () => {
+          closeSubmenu();
+          const sub = el('div', 'tok-quick-menu tok-quick-submenu', {
+            role: 'menu',
+            style: 'position:fixed;top:0;left:0;min-width:210px;z-index:1000;'
+          });
+          for (const child of item.children) {
+            const cRow = el('button', 'tok-quick-menu-item', { type: 'button', role: 'menuitem', tabindex: '-1' });
+            cRow.appendChild(el('span', undefined, undefined, t(child.labelKey)));
+            if (child.shortcut) cRow.appendChild(kbd(child.shortcut));
+            cRow.addEventListener('mouseenter', () => cRow.focus());
+            cRow.addEventListener('click', () => {
+              this.closeDropdown();
+              this.callbacks.onMenuAction(child.action);
+            });
+            sub.appendChild(cRow);
+          }
+          hostEl.appendChild(sub);
+          const ddRect = dropdown.getBoundingClientRect();
+          const rowRect = row.getBoundingClientRect();
+          const subW = sub.offsetWidth || 210;
+          const subH = sub.offsetHeight || 160;
+          const preferredLeft = isRtl ? ddRect.left - subW - 4 : ddRect.right + 4;
+          const fallbackLeft = isRtl ? ddRect.right + 4 : ddRect.left - subW - 4;
+          const left = preferredLeft >= 8 && preferredLeft + subW <= window.innerWidth - 8
+            ? preferredLeft
+            : Math.max(8, Math.min(window.innerWidth - subW - 8, fallbackLeft));
+          const top = Math.max(8, Math.min(window.innerHeight - subH - 8, rowRect.top));
+          sub.style.left = `${left}px`;
+          sub.style.top = `${top}px`;
+          this.activeSubmenu = sub;
+          activeSubOwner = row;
+          row.setAttribute('aria-expanded', 'true');
+        };
+
+        row.addEventListener('mouseenter', () => {
+          row.focus();
+          openSub();
+        });
+        row.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          if (activeSubOwner === row && this.activeSubmenu) {
+            closeSubmenu();
+          } else {
+            openSub();
+          }
+        });
+        subWrap.appendChild(row);
+        rows.push(row);
+        dropdown.appendChild(subWrap);
+        continue;
+      }
+
       const row = el('button', 'tok-quick-menu-item', { type: 'button', role: 'menuitem', tabindex: '-1' });
       row.appendChild(el('span', undefined, undefined, t(item.labelKey)));
       if (item.shortcut) row.appendChild(kbd(item.shortcut));
-      row.addEventListener('mouseenter', () => row.focus());
+      row.addEventListener('mouseenter', () => {
+        closeSubmenu();
+        row.focus();
+      });
       row.addEventListener('click', () => {
         this.closeDropdown();
         this.callbacks.onMenuAction(item.action);
@@ -451,6 +616,10 @@ export class TopSystemBar {
   }
 
   private closeDropdown(): void {
+    if (this.activeSubmenu) {
+      this.activeSubmenu.remove();
+      this.activeSubmenu = null;
+    }
     if (this.activeDropdown) {
       this.activeDropdown.remove();
       this.activeDropdown = null;

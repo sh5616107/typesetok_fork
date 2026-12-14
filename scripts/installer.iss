@@ -7,11 +7,12 @@
 #define MyAppName "TypesetOK"
 ; build-installer.mjs passes /DMyAppVersion=<package.json version>
 #ifndef MyAppVersion
-  #define MyAppVersion "0.35.0"
+  #define MyAppVersion "0.61.1"
 #endif
 #define MyAppPublisher "TypesetOK Team"
 #define MyAppURL "https://github.com/TypesetOK/typesetok"
 #define MyAppExeName "TypesetOK.exe"
+#define MyAppUninstallKey "Software\Microsoft\Windows\CurrentVersion\Uninstall\{E1B385C9-5D8A-4A73-98FB-364F36AA8C80}_is1"
 #define SourceDir "..\dist\TypesetOK-v" + MyAppVersion + "-windows-x64"
 
 ; RuntimeMode: "tauri" (Tauri v2 native shell)
@@ -46,12 +47,15 @@ AppPublisher={#MyAppPublisher}
 AppPublisherURL={#MyAppURL}
 AppSupportURL={#MyAppURL}
 AppUpdatesURL={#MyAppURL}
-AppMutex=TypesetOK_Desktop_App_Mutex
+PrivilegesRequired=admin
+UsePreviousTasks=yes
+UsePreviousLanguage=no
 
 ; Destination Directory selection enabled
 DefaultDirName={autopf}\{#MyAppName}
 DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
+UninstallDisplayIcon={app}\{#MyAppExeName}
 LicenseFile=LICENSE.rtf
 OutputDir=..\dist
 #if OfflineWebView2 == "1"
@@ -84,9 +88,9 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [CustomMessages]
 ; Hebrew translations
 hebrew.LaunchProgram=הפעל את TypesetOK כעת
-hebrew.ShortcutsGroup=קיצורי דרך וסרגל המשימות
+hebrew.ShortcutsGroup=קיצורי דרך
 hebrew.CreateDesktopIcon=צור קיצור דרך בשולחן העבודה
-hebrew.CreateTaskbarIcon=צור קיצור דרך בתפריט התחל והצמד לסרגל המשימות
+hebrew.CreateStartMenuIcon=צור קיצור דרך בתפריט התחל
 hebrew.ProjectsDirTitle=בחירת תיקיית פרויקטים
 hebrew.ProjectsDirSubtitle=בחר את התיקייה שבה ייפתחו ויישמרו כל פרויקטי העימוד שלך כברירת מחדל.
 hebrew.ProjectsDirPrompt=תיקיית פרויקטים של TypesetOK:
@@ -95,9 +99,9 @@ hebrew.InstallingWebView2=מתקין רכיב Microsoft Edge WebView2 Runtime (�
 
 ; English translations
 english.LaunchProgram=Launch TypesetOK now
-english.ShortcutsGroup=Shortcuts and Taskbar
+english.ShortcutsGroup=Shortcuts
 english.CreateDesktopIcon=Create a desktop shortcut
-english.CreateTaskbarIcon=Create Start Menu and Taskbar shortcut
+english.CreateStartMenuIcon=Create a Start Menu shortcut
 english.ProjectsDirTitle=Select Projects Directory
 english.ProjectsDirSubtitle=Choose the directory where all your typesetting projects will be saved and opened by default.
 english.ProjectsDirPrompt=TypesetOK Projects Directory:
@@ -105,8 +109,8 @@ english.WebView2MissingMessage=Microsoft Edge WebView2 Runtime is not installed 
 english.InstallingWebView2=Installing Microsoft Edge WebView2 Runtime (offline)...
 
 [Tasks]
-Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:ShortcutsGroup}"; Flags: unchecked
-Name: "taskbaricon"; Description: "{cm:CreateTaskbarIcon}"; GroupDescription: "{cm:ShortcutsGroup}"
+Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:ShortcutsGroup}"
+Name: "startmenuicon"; Description: "{cm:CreateStartMenuIcon}"; GroupDescription: "{cm:ShortcutsGroup}"
 
 [Files]
 ; Core application files (always installed)
@@ -127,16 +131,14 @@ Source: "..\assets\fonts\NotoSerifHebrew-Regular.ttf"; DestDir: "{autofonts}"; F
 
 [Registry]
 ; Associate .tok document unconditionally (TypesetOK is the native document editor)
-Root: HKA; Subkey: "Software\Classes\.tok"; ValueType: string; ValueName: ""; ValueData: "TypesetOK.Document"; Flags: uninsdeletevalue
+Root: HKA; Subkey: "Software\Classes\.tok"; ValueType: string; ValueName: ""; ValueData: "TypesetOK.Document"; Flags: uninsdeletekeyifempty
 Root: HKA; Subkey: "Software\Classes\TypesetOK.Document"; ValueType: string; ValueName: ""; ValueData: "TypesetOK Document"; Flags: uninsdeletekey
 Root: HKA; Subkey: "Software\Classes\TypesetOK.Document\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\resources\icon.ico,0"
 Root: HKA; Subkey: "Software\Classes\TypesetOK.Document\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
 
 [Icons]
-Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\resources\icon.ico"; Tasks: taskbaricon
-Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\resources\icon.ico"; Tasks: taskbaricon
-Name: "{group}\{cm:UninstallProgram,{#MyAppName}}"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\resources\icon.ico"; Check: DesktopIconCheck
+Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; IconFilename: "{app}\resources\icon.ico"; Tasks: startmenuicon
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; IconFilename: "{app}\resources\icon.ico"; Tasks: desktopicon
 
 [Run]
 #if OfflineWebView2 == "1"
@@ -154,11 +156,11 @@ var
   Ver: string;
 begin
   Result := False;
-  if RegQueryStringValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}', 'pv', Ver) and (Ver <> '') then
+  if RegQueryStringValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}', 'pv', Ver) and (Ver <> '') and (Ver <> '0.0.0.0') then
     Result := True
-  else if RegQueryStringValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}', 'pv', Ver) and (Ver <> '') then
+  else if RegQueryStringValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}', 'pv', Ver) and (Ver <> '') and (Ver <> '0.0.0.0') then
     Result := True
-  else if RegQueryStringValue(HKEY_CURRENT_USER, 'Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}', 'pv', Ver) and (Ver <> '') then
+  else if RegQueryStringValue(HKEY_CURRENT_USER, 'Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}', 'pv', Ver) and (Ver <> '') and (Ver <> '0.0.0.0') then
     Result := True;
 end;
 
@@ -180,49 +182,43 @@ begin
   end;
 end;
 
+function GetExistingProjectsDir: string;
+var
+  Dir: string;
+begin
+  Result := '';
+  if RegQueryStringValue(HKEY_CURRENT_USER, 'Software\TypesetOK', 'ProjectsDir', Dir) and (Trim(Dir) <> '') then
+    Result := Trim(Dir)
+  else if RegQueryStringValue(HKEY_LOCAL_MACHINE, 'Software\TypesetOK', 'ProjectsDir', Dir) and (Trim(Dir) <> '') then
+    Result := Trim(Dir);
+end;
+
 function DetectPreviousInstallation: Boolean;
 var
   PrevVer: string;
 begin
   Result := False;
-  if RegQueryStringValue(HKEY_LOCAL_MACHINE, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{#SetupSetting("AppId")}_is1', 'DisplayVersion', PrevVer) then
+  if RegQueryStringValue(HKEY_LOCAL_MACHINE, '{#MyAppUninstallKey}', 'DisplayVersion', PrevVer) then
     Result := True
-  else if RegQueryStringValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{#SetupSetting("AppId")}_is1', 'DisplayVersion', PrevVer) then
-    Result := True
-  else if RegKeyExists(HKEY_LOCAL_MACHINE, 'Software\TypesetOK') or RegKeyExists(HKEY_CURRENT_USER, 'Software\TypesetOK') then
+  else if RegQueryStringValue(HKEY_CURRENT_USER, '{#MyAppUninstallKey}', 'DisplayVersion', PrevVer) then
     Result := True
   else if FileExists(ExpandConstant('{autopf}\{#MyAppName}\{#MyAppExeName}')) then
     Result := True;
 end;
 
-function DesktopIconCheck: Boolean;
-begin
-  if IsUpgradeInstall then
-    Result := FileExists(ExpandConstant('{autodesktop}\{#MyAppName}.lnk')) or FileExists(ExpandConstant('{userdesktop}\{#MyAppName}.lnk'))
-  else
-    Result := WizardIsTaskSelected('desktopicon');
-end;
-
 function ShouldSkipPage(PageID: Integer): Boolean;
-var
-  ExistingProjectsDir: string;
 begin
   Result := False;
-  if IsUpgradeInstall then
+  if IsUpgradeInstall and (ProjectsDirPage <> nil) and (PageID = ProjectsDirPage.ID) then
   begin
-    // In upgrade mode: skip shortcut selection (relies on user choice from initial install)
-    if PageID = wpSelectTasks then
-      Result := True
-    // Skip projects directory selection if already configured in registry
-    else if (ProjectsDirPage <> nil) and (PageID = ProjectsDirPage.ID) then
-    begin
-      if RegQueryStringValue(HKEY_CURRENT_USER, 'Software\TypesetOK', 'ProjectsDir', ExistingProjectsDir) and (ExistingProjectsDir <> '') then
-        Result := True;
-    end;
+    if GetExistingProjectsDir <> '' then
+      Result := True;
   end;
 end;
 
 procedure InitializeWizard;
+var
+  ExistingProjectsDir: string;
 begin
   IsUpgradeInstall := DetectPreviousInstallation;
 
@@ -245,24 +241,42 @@ begin
     ''
   );
   ProjectsDirPage.Add('');
-  ProjectsDirPage.Values[0] := ExpandConstant('{userdocs}\TypesetOK Projects');
+  ExistingProjectsDir := GetExistingProjectsDir;
+  if ExistingProjectsDir <> '' then
+    ProjectsDirPage.Values[0] := ExistingProjectsDir
+  else
+    ProjectsDirPage.Values[0] := ExpandConstant('{userdocs}\TypesetOK Projects');
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   SelectedProjectsDir: string;
+  ExistingLang: string;
+  LangCode: string;
 begin
   if CurStep = ssPostInstall then
   begin
-    SelectedProjectsDir := ProjectsDirPage.Values[0];
+    SelectedProjectsDir := Trim(ProjectsDirPage.Values[0]);
     if SelectedProjectsDir <> '' then
     begin
       ForceDirectories(SelectedProjectsDir);
       RegWriteStringValue(HKEY_CURRENT_USER, 'Software\TypesetOK', 'ProjectsDir', SelectedProjectsDir);
     end;
+
     if ActiveLanguage = 'hebrew' then
-      RegWriteStringValue(HKEY_CURRENT_USER, 'Software\TypesetOK', 'Language', 'he')
+      LangCode := 'he'
     else
-      RegWriteStringValue(HKEY_CURRENT_USER, 'Software\TypesetOK', 'Language', 'en');
+      LangCode := 'en';
+
+    // On silent upgrades, keep the previously configured language instead of resetting to default
+    if WizardSilent and (
+      (RegQueryStringValue(HKEY_CURRENT_USER, 'Software\TypesetOK', 'Language', ExistingLang) and (Trim(ExistingLang) <> '')) or
+      (RegQueryStringValue(HKEY_LOCAL_MACHINE, 'Software\TypesetOK', 'Language', ExistingLang) and (Trim(ExistingLang) <> ''))
+    ) then
+      Exit;
+
+    RegWriteStringValue(HKEY_CURRENT_USER, 'Software\TypesetOK', 'Language', LangCode);
+    if IsAdminInstallMode then
+      RegWriteStringValue(HKEY_LOCAL_MACHINE, 'Software\TypesetOK', 'Language', LangCode);
   end;
 end;

@@ -120,6 +120,10 @@ export class PluginEngine {
   private subscriptionsByPlugin = new Map<string, Disposable[]>();
   /** Isolated WebWorkers per plugin (browser/WebView2 runtime) */
   private workersByPlugin = new Map<string, { worker: Worker; blobUrl: string }>();
+  /** Built-in event listeners for plugins when host delegate does not supply an event bus */
+  private eventListeners = new Map<string, Set<(...args: any[]) => void>>();
+  /** Active modals opened via openModal fallback or worker bridge */
+  private activeModals = new Map<string, Disposable>();
 
   // System & Environment Status
   private isSafeMode = false;
@@ -147,6 +151,19 @@ export class PluginEngine {
 
   public setDelegate(delegate: PluginAppDelegate): void {
     this.delegate = delegate;
+  }
+
+  /** Dispatches a host event to all subscribed plugins. */
+  public emit(event: string, ...args: any[]): void {
+    const listeners = this.eventListeners.get(event);
+    if (!listeners) return;
+    for (const fn of [...listeners]) {
+      try {
+        fn(...args);
+      } catch (err) {
+        console.error('[PluginEngine] Event listener error:', err);
+      }
+    }
   }
 
   public getIsSafeMode(): boolean {
@@ -236,11 +253,31 @@ export class PluginEngine {
     return this.activated.has(pluginId);
   }
 
-  /** Checks whether a plugin has been granted a specific capability/permission */
+  /** Emits an editor/canvas/view event to all registered plugin listeners. */
+  public emitEvent(event: string, ...args: any[]): void {
+    const set = this.eventListeners.get(event);
+    if (set) {
+      for (const listener of set) {
+        try {
+          listener(...args);
+        } catch (err) {
+          console.error(`[TOK-PLUGIN] Event listener error (${event}):`, err);
+        }
+      }
+    }
+    for (const { worker } of this.workersByPlugin.values()) {
+      try {
+        worker.postMessage({ type: 'event', event, args });
+      } catch {
+        // Ignore worker post errors on teardown
+      }
+    }
+  }
+
+  /** Checks whether a plugin has been granted a specific capability/permission (fail-closed). */
   private hasPermission(p: PluginItem, perm: PluginPermission): boolean {
-    // If no permissions array is declared, allow standard non-destructive permissions
     if (!p.permissions || p.permissions.length === 0) {
-      return perm !== 'network:fetch';
+      return false;
     }
     return p.permissions.includes(perm);
   }
@@ -381,7 +418,23 @@ export class PluginEngine {
       },
       batch: (fn: () => void): void => {
         this.assertPermission(p, 'document:write', 'run batch mutations');
-        fn();
+        const prevLoad = this.delegate?.loadStory;
+        let bufferedStory: StoryParagraph[] | null = null;
+        if (this.delegate && prevLoad) {
+          this.delegate.loadStory = (paras: StoryParagraph[]) => {
+            bufferedStory = paras;
+          };
+        }
+        try {
+          fn();
+        } finally {
+          if (this.delegate && prevLoad) {
+            this.delegate.loadStory = prevLoad;
+          }
+        }
+        if (bufferedStory) {
+          prevLoad?.(bufferedStory);
+        }
       },
       transformText: (transformFn: (text: string, para: StoryParagraph) => string): void => {
         this.assertPermission(p, 'document:write', 'transform document text');
@@ -409,7 +462,9 @@ export class PluginEngine {
           subscriptions!.push(d);
           return d;
         }
-        return { dispose: () => {} };
+        const d = this.openFallbackModal(title, render);
+        subscriptions!.push(d);
+        return d;
       }
     };
 
@@ -439,12 +494,21 @@ export class PluginEngine {
     // 4. Events API
     const eventsAPI: TokEventsAPI = {
       on: (event: string, listener: (...args: any[]) => void): Disposable => {
-        if (this.delegate?.on) {
-          const d = this.delegate.on(event, listener);
-          subscriptions!.push(d);
-          return d;
+        let set = this.eventListeners.get(event);
+        if (!set) {
+          set = new Set();
+          this.eventListeners.set(event, set);
         }
-        return { dispose: () => {} };
+        set.add(listener);
+        const delegateDisp = this.delegate?.on ? this.delegate.on(event, listener) : undefined;
+        const d: Disposable = {
+          dispose: () => {
+            set?.delete(listener);
+            delegateDisp?.dispose();
+          }
+        };
+        subscriptions!.push(d);
+        return d;
       }
     };
 
@@ -717,13 +781,15 @@ export class PluginEngine {
 
   let _snap = ${initialSnapshot};
   const _perms = new Set(${permsJson});
-  const _hasPerm = (perm) => _perms.size === 0 ? perm !== 'network:fetch' : _perms.has(perm);
+  const _hasPerm = (perm) => _perms.has(perm);
   const _assertPerm = (perm, action) => {
     if (!_hasPerm(perm)) {
       throw new Error("[TOK-SECURITY] Permission denied: requires '" + perm + "' to " + action);
     }
   };
 
+  const _eventListeners = new Map();
+  let _modalSeq = 0;
   const _commands = new Map();
   const _deactivates = [];
   const _post = (type, payload) => self.postMessage({ type, payload });
@@ -811,7 +877,18 @@ export class PluginEngine {
       setViewMode: (mode) => _post('setViewMode', { mode }),
       getTheme: () => _snap.theme || 'classic-blue',
       getLanguage: () => _snap.language || 'he',
-      openModal: () => ({ dispose: () => {} }),
+      openModal: (title, render) => {
+        _assertPerm('ui:modals', 'open custom modal dialogs');
+        const modalId = 'm-' + (++_modalSeq);
+        const box = { innerHTML: '', textContent: '' };
+        try {
+          if (typeof render === 'function') render(box);
+        } catch (err) {
+          box.textContent = err && err.message ? err.message : String(err);
+        }
+        _post('openModal', { modalId, title: String(title || ''), html: box.innerHTML, text: box.textContent });
+        return { dispose: () => _post('closeModal', { modalId }) };
+      },
     },
     canvas: {
       getPageCount: () => _snap.pageCount || 1,
@@ -822,11 +899,32 @@ export class PluginEngine {
       toggleMarginsGuide: () => { _assertPerm('canvas:navigate', 'toggle margins'); _post('toggleMarginsGuide', {}); },
       toggleBaselineGuide: () => { _assertPerm('canvas:navigate', 'toggle baseline'); _post('toggleBaselineGuide', {}); },
     },
-    events: { on: () => ({ dispose: () => {} }) },
+    events: {
+      on: (event, listener) => {
+        if (typeof listener !== 'function') return { dispose: () => {} };
+        let set = _eventListeners.get(event);
+        if (!set) {
+          set = new Set();
+          _eventListeners.set(event, set);
+          _post('subscribeEvent', { event });
+        }
+        set.add(listener);
+        return { dispose: () => set.delete(listener) };
+      }
+    },
   };
 
   self.addEventListener('message', async (ev) => {
     const msg = ev.data || {};
+    if (msg.type === 'dispatch-event') {
+      const set = _eventListeners.get(msg.event);
+      if (set) {
+        for (const fn of set) {
+          try { fn(...(msg.args || [])); } catch (e) { _post('error', { message: String(e) }); }
+        }
+      }
+      return;
+    }
     if (msg.type === 'invoke-command') {
       if (msg.snapshot) _snap = Object.assign({}, _snap, msg.snapshot);
       const fn = _commands.get(msg.commandId);
@@ -923,6 +1021,34 @@ export class PluginEngine {
         case 'toggleBaselineGuide':
           ctx.canvas.toggleBaselineGuide();
           break;
+        case 'openModal': {
+          const d = ctx.ui.openModal(String(payload.title || ''), (container) => {
+            if (payload.html) {
+              container.replaceChildren(sanitizePluginModalHtml(String(payload.html)));
+            } else {
+              container.textContent = String(payload.text || '');
+            }
+          });
+          if (payload.modalId) {
+            this.activeModals.set(String(payload.modalId), d);
+          }
+          break;
+        }
+        case 'closeModal': {
+          const d = payload.modalId ? this.activeModals.get(String(payload.modalId)) : undefined;
+          d?.dispose();
+          if (payload.modalId) this.activeModals.delete(String(payload.modalId));
+          break;
+        }
+        case 'subscribeEvent': {
+          const evName = String(payload.event || '');
+          if (evName) {
+            ctx.events.on(evName, (...args: any[]) => {
+              worker.postMessage({ type: 'dispatch-event', event: evName, args });
+            });
+          }
+          break;
+        }
         case 'error':
           console.error(`[PLUGIN-WORKER] ${p.name}:`, payload.message);
           p.error = payload.message;
@@ -939,6 +1065,51 @@ export class PluginEngine {
     this.workersByPlugin.set(p.id, { worker, blobUrl });
     console.log(`[PLUGIN-ENGINE] Activated plugin in isolated WebWorker: ${p.name}`);
     return true;
+  }
+
+  private openFallbackModal(
+    title: string,
+    render: (container: HTMLElement) => void | (() => void)
+  ): Disposable {
+    if (typeof document === 'undefined') return { dispose: () => {} };
+    const overlay = document.createElement('div');
+    overlay.className = 'tok-overlay tok-open';
+    const card = document.createElement('div');
+    card.className = 'tok-dialog tok-modal-card';
+    card.style.cssText = 'max-width:520px;width:90%;margin:auto;padding:16px 20px;';
+    const header = document.createElement('div');
+    header.style.cssText = 'display:flex;align-items:center;justify-content:space-between;margin-bottom:12px;';
+    const h2 = document.createElement('h3');
+    h2.textContent = title;
+    h2.style.margin = '0';
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'tok-btn tok-btn-xs tok-btn-ghost';
+    closeBtn.textContent = '×';
+    header.append(h2, closeBtn);
+    const body = document.createElement('div');
+    card.append(header, body);
+    overlay.appendChild(card);
+    document.body.appendChild(overlay);
+
+    let cleanup: void | (() => void);
+    try {
+      cleanup = render(body);
+    } catch (err) {
+      body.textContent = String(err);
+    }
+
+    const dispose = () => {
+      if (typeof cleanup === 'function') {
+        try { cleanup(); } catch {}
+      }
+      overlay.remove();
+    };
+    closeBtn.addEventListener('click', dispose);
+    overlay.addEventListener('click', (e) => {
+      if (e.target === overlay) dispose();
+    });
+    return { dispose };
   }
 
   /**
@@ -1044,4 +1215,60 @@ export class PluginEngine {
       await host.openPluginsFolder();
     }
   }
+}
+
+const ALLOWED_PLUGIN_MODAL_TAGS = new Set([
+  'div', 'span', 'p', 'br', 'hr', 'strong', 'b', 'em', 'i', 'u', 's',
+  'code', 'pre', 'blockquote', 'ul', 'ol', 'li', 'h1', 'h2', 'h3', 'h4',
+  'table', 'thead', 'tbody', 'tr', 'th', 'td', 'label', 'small',
+]);
+
+const ALLOWED_PLUGIN_MODAL_ATTRS = new Set([
+  'class', 'dir', 'lang', 'title', 'colspan', 'rowspan',
+]);
+
+function sanitizePluginModalHtml(rawHtml: string): DocumentFragment {
+  const doc = new DOMParser().parseFromString(rawHtml, 'text/html');
+  const fragment = document.createDocumentFragment();
+
+  const cloneSafeNode = (node: Node): Node | null => {
+    if (node.nodeType === Node.TEXT_NODE) {
+      return document.createTextNode(node.textContent ?? '');
+    }
+    if (node.nodeType !== Node.ELEMENT_NODE) {
+      return null;
+    }
+    const el = node as Element;
+    const tag = el.tagName.toLowerCase();
+    if (!ALLOWED_PLUGIN_MODAL_TAGS.has(tag)) {
+      if (tag === 'script' || tag === 'style' || tag === 'iframe' || tag === 'object' || tag === 'embed') {
+        return null;
+      }
+      const fallback = document.createDocumentFragment();
+      for (const child of Array.from(el.childNodes)) {
+        const safeChild = cloneSafeNode(child);
+        if (safeChild) fallback.appendChild(safeChild);
+      }
+      return fallback;
+    }
+
+    const safeEl = document.createElement(tag);
+    for (const attr of Array.from(el.attributes)) {
+      const name = attr.name.toLowerCase();
+      if (ALLOWED_PLUGIN_MODAL_ATTRS.has(name)) {
+        safeEl.setAttribute(name, attr.value);
+      }
+    }
+    for (const child of Array.from(el.childNodes)) {
+      const safeChild = cloneSafeNode(child);
+      if (safeChild) safeEl.appendChild(safeChild);
+    }
+    return safeEl;
+  };
+
+  for (const child of Array.from(doc.body.childNodes)) {
+    const safeChild = cloneSafeNode(child);
+    if (safeChild) fragment.appendChild(safeChild);
+  }
+  return fragment;
 }

@@ -1,6 +1,6 @@
 use crate::document::{
     build_font_manager, load_package_or_doc, manifest_for_root, parse_document_json,
-    run_builtin_plugins, save_package,
+    run_builtin_plugins,
 };
 use crate::error::EngineServiceError;
 use crate::export::{
@@ -11,10 +11,10 @@ use serde::Serialize;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::UNIX_EPOCH;
+use std::time::{SystemTime, UNIX_EPOCH};
 use tok_core::id::NodeId;
 use tok_core::model::{DocumentModel, DocumentRoot};
-use tok_core::transaction::CompoundTransaction;
+use tok_core::transaction::{CompoundTransaction, TransactionStack};
 use tok_pdf::preflight::PreflightReport;
 use tok_plugin_host::PluginHost;
 use tok_storage::package::{TokManifest, TokPackage};
@@ -138,6 +138,7 @@ pub struct WorkspaceSession {
     plugin_host: PluginHost,
     last_pages: Vec<Arc<PageLayoutBox>>,
     last_document_id: Option<NodeId>,
+    tx_stack: TransactionStack,
     /// Standard and bleed the post-typeset print check is evaluated against (the export settings).
     preflight_request: PreflightRequest,
 }
@@ -239,6 +240,7 @@ impl WorkspaceSession {
             plugin_host: PluginHost::with_builtin_plugins(),
             last_pages: Vec::new(),
             last_document_id: None,
+            tx_stack: TransactionStack::new(250),
             preflight_request: PreflightRequest::default(),
         }
     }
@@ -251,6 +253,28 @@ impl WorkspaceSession {
 
     pub fn document(&self) -> Option<&DocumentModel> {
         self.document.as_ref()
+    }
+
+    pub fn clear_cache(&mut self) {
+        self.engine.clear_cache();
+        self.last_pages.clear();
+    }
+
+    /// Mutates the active document's `DocumentOutline` (initializing one if absent) and
+    /// persists the updated `DocumentRoot` back into the session.
+    pub fn mutate_outline<F, R>(&mut self, f: F) -> Result<R, EngineServiceError>
+    where
+        F: FnOnce(&mut tok_core::outline::DocumentOutline) -> R,
+    {
+        let doc = self.document.as_mut().ok_or_else(|| {
+            EngineServiceError::Validation("No active document in workspace session".to_string())
+        })?;
+        let mut root = (*doc.snapshot()).clone();
+        let mut outline = root.outline.take().unwrap_or_default();
+        let res = f(&mut outline);
+        root.outline = Some(outline);
+        doc.update_root(root);
+        Ok(res)
     }
 
     pub fn manifest(&self) -> &TokManifest {
@@ -421,6 +445,7 @@ impl WorkspaceSession {
         self.last_document_id = Some(doc.root().id);
         self.last_pages.clear();
         self.engine.clear_cache();
+        self.tx_stack.clear();
         self.document = Some(doc);
         Ok(self.document.as_ref().expect("document just stored"))
     }
@@ -429,17 +454,17 @@ impl WorkspaceSession {
     pub fn save_active_package(
         &self,
         output: &Path,
-        fonts_dir: Option<&Path>,
+        _fonts_dir: Option<&Path>,
     ) -> Result<(), EngineServiceError> {
         let doc = self.document.as_ref().ok_or_else(|| {
             EngineServiceError::Validation("No active document in workspace session".to_string())
         })?;
-        save_package(
+        crate::document::save_package_with_font_manager(
             doc,
             self.manifest.clone(),
             output,
             self.assets_package.as_ref(),
-            fonts_dir,
+            &self.engine.font_manager,
         )
     }
 
@@ -513,9 +538,60 @@ impl WorkspaceSession {
         assets_from: Option<&Path>,
         with_preflight: bool,
     ) -> Result<TypesetOutput, EngineServiceError> {
+        self.typeset_json_or_path_with_mode(
+            document_json,
+            input_path,
+            fonts_dir,
+            assets_from,
+            with_preflight,
+            false,
+            None,
+        )
+    }
+
+    /// Loads or parses a document target, syncs fonts/assets, and typesets incrementally when eligible.
+    #[allow(clippy::too_many_arguments)]
+    pub fn typeset_json_or_path_with_mode(
+        &mut self,
+        document_json: Option<&str>,
+        input_path: Option<&Path>,
+        fonts_dir: Option<&Path>,
+        assets_from: Option<&Path>,
+        with_preflight: bool,
+        incremental: bool,
+        modified_node_id: Option<NodeId>,
+    ) -> Result<TypesetOutput, EngineServiceError> {
         let doc =
             self.prepare_session_target(document_json, input_path, fonts_dir, assets_from, 20)?;
-        Ok(self.typeset_document(doc.root(), with_preflight))
+        let root = doc.root().clone();
+        let can_incremental = incremental
+            && self.last_document_id == Some(root.id)
+            && !self.last_pages.is_empty()
+            && self.engine.config() == &TypesettingEngineConfig::from_document_root(&root);
+        if can_incremental {
+            let (arc_pages, _diag) = self.typeset_incremental_owned(root, modified_node_id);
+            let mut pages: Vec<PageLayoutBox> = arc_pages.iter().map(|p| (**p).clone()).collect();
+            if let Some(doc_ref) = self.document.as_ref() {
+                apply_footnote_separator_rules(doc_ref.root(), &mut pages);
+            }
+            let preflight = if with_preflight {
+                self.document.as_ref().map(|doc_ref| {
+                    evaluate_preflight(
+                        doc_ref.root(),
+                        &pages,
+                        &self.engine.font_manager,
+                        self.assets_package.as_ref(),
+                        &self.preflight_request,
+                    )
+                })
+            } else {
+                None
+            };
+            self.last_pages = pages.iter().cloned().map(Arc::new).collect();
+            Ok(TypesetOutput { pages, preflight })
+        } else {
+            Ok(self.typeset_document(&root, with_preflight))
+        }
     }
 
     /// Parses JSON document state, syncs external fonts/assets, and atomically writes a `.tok` package.
@@ -528,12 +604,12 @@ impl WorkspaceSession {
     ) -> Result<(), EngineServiceError> {
         let (doc, manifest) = parse_document_json(document_json)?;
         self.sync_fonts_and_assets(fonts_dir, assets_from, None);
-        save_package(
+        crate::document::save_package_with_font_manager(
             &doc,
             manifest.clone(),
             output_path,
             self.assets_package.as_ref(),
-            fonts_dir,
+            &self.engine.font_manager,
         )?;
         self.document = Some(doc);
         self.manifest = manifest;
@@ -656,6 +732,75 @@ impl WorkspaceSession {
         let _ = self.ensure_active_layout()?;
         let pages = self.last_pages_owned();
         Ok(render_html_string(&pages))
+    }
+
+    /// Applies an atomic [`CompoundTransaction`] to the active document via `TransactionStack`.
+    pub fn apply_transaction(
+        &mut self,
+        tx: CompoundTransaction,
+        coalesce: bool,
+    ) -> Result<Option<NodeId>, EngineServiceError> {
+        let doc = self.document.as_mut().ok_or_else(|| {
+            EngineServiceError::Validation("No active document in workspace session".to_string())
+        })?;
+        let modified_id = tx
+            .operations
+            .iter()
+            .filter_map(|op| op.affected_node_id())
+            .fold(None, |acc: Option<NodeId>, id| match acc {
+                None => Some(id),
+                Some(prev) if prev == id => Some(prev),
+                Some(_) => None,
+            });
+        let root = doc.root_mut();
+        if coalesce {
+            let now_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            self.tx_stack
+                .apply_coalesced(tx, root, now_ms, 500)
+                .map_err(|e| EngineServiceError::Validation(e.to_string()))?;
+        } else {
+            self.tx_stack
+                .apply(tx, root)
+                .map_err(|e| EngineServiceError::Validation(e.to_string()))?;
+        }
+        Ok(modified_id)
+    }
+
+    pub fn undo(&mut self) -> Result<bool, EngineServiceError> {
+        if !self.tx_stack.can_undo() {
+            return Ok(false);
+        }
+        let doc = self.document.as_mut().ok_or_else(|| {
+            EngineServiceError::Validation("No active document in workspace session".to_string())
+        })?;
+        self.tx_stack
+            .undo(doc.root_mut())
+            .map_err(|e| EngineServiceError::Validation(e.to_string()))?;
+        Ok(true)
+    }
+
+    pub fn redo(&mut self) -> Result<bool, EngineServiceError> {
+        if !self.tx_stack.can_redo() {
+            return Ok(false);
+        }
+        let doc = self.document.as_mut().ok_or_else(|| {
+            EngineServiceError::Validation("No active document in workspace session".to_string())
+        })?;
+        self.tx_stack
+            .redo(doc.root_mut())
+            .map_err(|e| EngineServiceError::Validation(e.to_string()))?;
+        Ok(true)
+    }
+
+    pub fn can_undo(&self) -> bool {
+        self.tx_stack.can_undo()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        self.tx_stack.can_redo()
     }
 
     /// Runs built-in Rust typographic plugins against the active session document.

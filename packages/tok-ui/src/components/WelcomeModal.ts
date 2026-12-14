@@ -1,5 +1,6 @@
 import { t, tf, i18n } from '../i18n';
 import { el, icon, iconButton, button, appIcon } from '../ui';
+import { toHebrewGematria } from '../gematria';
 import { confirmDialog } from './ConfirmDialog';
 import { ModalController } from './ModalController';
 import { fillAppVersion } from '../appInfo';
@@ -17,6 +18,11 @@ import {
   removeRecentProject,
   renameRecentProject,
 } from '../services/recentProjectsStore';
+import {
+  resolveRecentBookCover,
+  torahCoverEmblemSvg,
+  type ResolvedBookCover
+} from '../utils/torahCover';
 
 export {
   RecentProject,
@@ -44,7 +50,7 @@ export interface WelcomeModalCallbacks {
 
 const SHELF_LIMIT = 12;
 
-/** Deterministic cover color from the book title: hsl(hue, 28%, 36%). */
+/** Deterministic hash value per book title (kept exported for deterministic cover selection & tests). */
 export function coverHue(title: string): number {
   return [...title].reduce((a, c) => (a * 31 + (c.codePointAt(0) || 0)) % 360, 20);
 }
@@ -63,6 +69,11 @@ export class WelcomeModal {
   private modal: ModalController;
   private query = '';
   private shelf: HTMLElement | null = null;
+  private searchWrap: HTMLElement | null = null;
+  private clockTimer: ReturnType<typeof setInterval> | null = null;
+  private clockTimeEl: HTMLElement | null = null;
+  private clockDateEl: HTMLElement | null = null;
+  private footClockEl: HTMLElement | null = null;
 
   constructor(callbacks: WelcomeModalCallbacks) {
     this.callbacks = callbacks;
@@ -80,15 +91,15 @@ export class WelcomeModal {
     this.element.addEventListener('dragover', (e) => {
       if (!e.dataTransfer?.types.includes('Files')) return;
       e.preventDefault();
-      this.element.querySelector('.tok-book-more')?.classList.add('tok-drag');
+      this.element.querySelector('.tok-book-more, .tok-shelf-dropzone')?.classList.add('tok-drag');
     });
     this.element.addEventListener('dragleave', (e) => {
       if (e.target === this.element || !this.element.contains(e.relatedTarget as Node)) {
-        this.element.querySelector('.tok-book-more')?.classList.remove('tok-drag');
+        this.element.querySelector('.tok-book-more, .tok-shelf-dropzone')?.classList.remove('tok-drag');
       }
     });
     this.element.addEventListener('drop', (e) => {
-      this.element.querySelector('.tok-book-more')?.classList.remove('tok-drag');
+      this.element.querySelector('.tok-book-more, .tok-shelf-dropzone')?.classList.remove('tok-drag');
       const files = Array.from(e.dataTransfer?.files ?? []);
       if (!files.length) return;
       e.preventDefault();
@@ -124,6 +135,10 @@ export class WelcomeModal {
   }
 
   public hide(): void {
+    if (this.clockTimer) {
+      clearInterval(this.clockTimer);
+      this.clockTimer = null;
+    }
     if (!this.isVisible) return;
     this.isVisible = false;
     this.element.classList.remove('tok-open');
@@ -132,13 +147,56 @@ export class WelcomeModal {
 
   private close(): void {
     if (!this.hasOpenDocument) {
-      if (this.callbacks.onExitApp) {
-        this.callbacks.onExitApp();
-      }
+      this.exitFromWindowButton();
       return;
     }
     this.hide();
     this.callbacks.onClose();
+  }
+
+  private exitFromWindowButton(): void {
+    const host = getHostBridge();
+    if (host.has('closeWindow')) {
+      void host.closeWindow();
+      return;
+    }
+    if (this.callbacks.onExitApp) {
+      this.callbacks.onExitApp();
+    } else if (this.hasOpenDocument) {
+      this.hide();
+      this.callbacks.onClose();
+    }
+  }
+
+  private updateClock(): void {
+    if (!this.clockTimeEl || !this.clockDateEl) return;
+    const now = new Date();
+    const hh = String(now.getHours()).padStart(2, '0');
+    const mm = String(now.getMinutes()).padStart(2, '0');
+    this.clockTimeEl.textContent = `${hh}:${mm}`;
+    let dateText = now.toLocaleDateString('he-IL');
+    try {
+      const weekday = new Intl.DateTimeFormat('he-IL', { weekday: 'long' }).format(now);
+      const parts = new Intl.DateTimeFormat('he-IL-u-ca-hebrew', {
+        day: 'numeric',
+        month: 'long',
+        year: 'numeric',
+      }).formatToParts(now);
+      const dayNum = Number(parts.find((p) => p.type === 'day')?.value || 0);
+      const monthName = parts.find((p) => p.type === 'month')?.value || '';
+      const yearNum = Number(parts.find((p) => p.type === 'year')?.value || 0);
+      if (dayNum > 0 && monthName && yearNum > 0) {
+        const dayHeb = toHebrewGematria(dayNum);
+        const yearHeb = toHebrewGematria(yearNum % 1000);
+        dateText = `${weekday}, ${dayHeb} ב${monthName} ${yearHeb}`;
+      }
+    } catch {
+      // Fallback to standard locale date
+    }
+    this.clockDateEl.textContent = dateText;
+    if (this.footClockEl) {
+      this.footClockEl.textContent = `${hh}:${mm} · ${dateText}`;
+    }
   }
 
   private render(): void {
@@ -178,10 +236,10 @@ export class WelcomeModal {
       if (host.has('maximizeWindow')) void host.maximizeWindow();
     });
 
-    const closeLabel = t(this.hasOpenDocument ? 'returnToDocument' : 'exitApp');
-    const closeBtn = el('button', 'tok-win-btn tok-win-close', { type: 'button', title: `${closeLabel} (Esc)`, 'aria-label': closeLabel });
+    const closeLabel = t('exitApp');
+    const closeBtn = el('button', 'tok-win-btn tok-win-close', { type: 'button', title: closeLabel, 'aria-label': closeLabel });
     closeBtn.innerHTML = '<svg viewBox="0 0 10 10"><line x1="2" y1="2" x2="8" y2="8" stroke-width="1.2" stroke-linecap="round"/><line x1="8" y1="2" x2="2" y2="8" stroke-width="1.2" stroke-linecap="round"/></svg>';
-    closeBtn.addEventListener('click', () => this.close());
+    closeBtn.addEventListener('click', () => this.exitFromWindowButton());
 
     winControls.appendChild(minBtn);
     winControls.appendChild(maxBtn);
@@ -199,17 +257,24 @@ export class WelcomeModal {
     card.appendChild(head);
 
     const actions = el('div', 'tok-shelf-actions');
-    actions.appendChild(button(t('shelfCreateOrImportWord'), {
+    actions.appendChild(button(t('shelfNewBook'), {
       className: 'tok-btn tok-btn-primary tok-shelf-big',
       icon: 'plus',
       attrs: { 'data-focus-key': 'new-book' },
-      onClick: () => this.callbacks.onNewBook({ wordFirst: true })
+      onClick: () => this.callbacks.onNewBook({ wordFirst: false })
+    }));
+    actions.appendChild(button(t('shelfOpenExistingBook'), {
+      className: 'tok-btn tok-shelf-big',
+      icon: 'folder',
+      attrs: { 'data-focus-key': 'open-book' },
+      onClick: () => this.callbacks.onOpenProject()
     }));
     card.appendChild(actions);
 
     const shelfHead = el('div', 'tok-shelf-bar');
     shelfHead.appendChild(el('h2', undefined, { id: 'tok-recent-h' }, t('shelfRecentBooks')));
     const searchWrap = el('label', 'tok-shelf-search');
+    this.searchWrap = searchWrap;
     searchWrap.appendChild(icon('search', 14));
     const search = el('input', 'tok-input', {
       type: 'search',
@@ -233,19 +298,32 @@ export class WelcomeModal {
     body.appendChild(card);
     this.element.appendChild(body);
 
-    // ---- Footer: user guide, version, settings and about ----
+    const clockWrap = el('div', 'tok-welcome-clock', { 'aria-hidden': 'true' });
+    this.clockTimeEl = el('div', 'tok-welcome-clock-time');
+    this.clockDateEl = el('div', 'tok-welcome-clock-date');
+    clockWrap.appendChild(this.clockTimeEl);
+    clockWrap.appendChild(this.clockDateEl);
+    this.element.appendChild(clockWrap);
+
+    // ---- Footer: user guide, version, compact clock (narrow viewports), settings and about ----
     const foot = el('footer', 'tok-welcome-foot');
     const guide = button(t('userGuide'), { className: 'tok-link', icon: 'help', iconSize: 15, onClick: () => this.callbacks.onOpenGuide?.() });
     foot.appendChild(guide);
     const verSpan = el('span');
     fillAppVersion(verSpan, (v) => tf('welcomeVersion', { v }));
     foot.appendChild(verSpan);
+    this.footClockEl = el('span', 'tok-welcome-foot-clock', { 'aria-hidden': 'true' });
+    foot.appendChild(this.footClockEl);
     foot.appendChild(el('span', 'tok-grow'));
     const corner = el('div', 'tok-shelf-corner');
     corner.appendChild(button(t('sidebarSettings'), { className: 'tok-link', attrs: { 'data-focus-key': 'settings' }, onClick: () => this.callbacks.onOpenSettings?.() }));
     corner.appendChild(button(t('sidebarAbout'), { className: 'tok-link', attrs: { 'data-focus-key': 'about' }, onClick: () => this.callbacks.onOpenAbout?.() }));
     foot.appendChild(corner);
     this.element.appendChild(foot);
+
+    this.updateClock();
+    if (this.clockTimer) clearInterval(this.clockTimer);
+    this.clockTimer = setInterval(() => this.updateClock(), 15_000);
   }
 
   private drawShelf(): void {
@@ -253,6 +331,9 @@ export class WelcomeModal {
     if (!shelf) return;
     shelf.replaceChildren();
     const all = getRecentProjects();
+    if (this.searchWrap) {
+      this.searchWrap.style.display = all.length > 0 ? '' : 'none';
+    }
     const q = this.query.trim().toLowerCase();
     const matches = all.filter((r) => !q || bookTitle(r).toLowerCase().includes(q) || (r.author || '').toLowerCase().includes(q));
     const list = q ? matches : matches.slice(0, SHELF_LIMIT);
@@ -262,28 +343,92 @@ export class WelcomeModal {
     }
     for (const rec of list) shelf.appendChild(this.bookCard(rec));
 
+    if (all.length === 0) {
+      const dropBtn = el('button', 'tok-dropzone tok-shelf-dropzone', { type: 'button', role: 'listitem', 'data-focus-key': 'shelf-more' });
+      dropBtn.appendChild(icon('upload', 18));
+      dropBtn.appendChild(el('span', undefined, undefined, t('shelfDropHint')));
+      dropBtn.addEventListener('click', () => this.callbacks.onOpenProject());
+      shelf.appendChild(dropBtn);
+      return;
+    }
+
     const more = el('button', 'tok-book tok-book-more', { type: 'button', role: 'listitem', 'data-focus-key': 'shelf-more' });
     more.appendChild(icon('upload', 18));
     more.appendChild(el('span', 'tok-book-more-label', undefined, t('shelfMoreBooks')));
-    more.appendChild(el('span', 'tok-book-more-hint', undefined, t('shelfDropHint')));
+    more.appendChild(el('span', 'tok-book-more-hint', undefined, t('shelfDropHintShort')));
     more.addEventListener('click', () => this.callbacks.onOpenProject());
     shelf.appendChild(more);
   }
 
+  private renderTorahCoverFace(cover: HTMLElement, resolved: ResolvedBookCover): void {
+    cover.classList.remove('tok-book-cover-real');
+    cover.classList.add('tok-book-cover-torah');
+    cover.setAttribute('data-binding', resolved.binding.id);
+
+    const frame = el('div', 'tok-cover-frame');
+    const emblem = el('div', 'tok-cover-ornament');
+    emblem.innerHTML = torahCoverEmblemSvg(resolved.title);
+    frame.appendChild(emblem);
+
+    frame.appendChild(el('div', 'tok-cover-title', undefined, resolved.title));
+    if (resolved.subtitle) {
+      frame.appendChild(el('div', 'tok-cover-subtitle', undefined, resolved.subtitle));
+    }
+    frame.appendChild(el('div', 'tok-cover-rule'));
+    if (resolved.author) {
+      frame.appendChild(el('div', 'tok-cover-author', undefined, resolved.author));
+    }
+    cover.appendChild(frame);
+  }
+
   private bookCard(rec: RecentProject): HTMLElement {
     const title = bookTitle(rec);
+    const resolved = resolveRecentBookCover(rec);
     const item = el('div', 'tok-book', { role: 'listitem' });
     const open = el('button', 'tok-book-open', { type: 'button', title: rec.path || title, 'data-focus-key': `book-${rec.path || rec.name}` });
-    const cover = el('div', 'tok-book-cover', { 'aria-hidden': 'true' });
-    cover.style.background = `hsl(${coverHue(title)} 28% 36%)`;
-    cover.appendChild(el('div', 'tok-cover-rule'));
-    cover.appendChild(el('div', 'tok-cover-title', undefined, title));
-    cover.appendChild(el('div', 'tok-cover-author', undefined, rec.author || ''));
+
+    const cover = el('div', 'tok-book-cover', {
+      'aria-hidden': 'true',
+      'data-binding': resolved.binding.id
+    });
+    cover.style.setProperty('--tok-cover-bg-top', resolved.binding.bgTop);
+    cover.style.setProperty('--tok-cover-bg-bottom', resolved.binding.bgBottom);
+    cover.style.setProperty('--tok-cover-spine', resolved.binding.spineBg);
+    cover.style.setProperty('--tok-cover-foil', resolved.binding.foil);
+    cover.style.setProperty('--tok-cover-foil-soft', resolved.binding.foilSoft);
+    cover.style.setProperty('--tok-cover-ink', resolved.binding.ink);
+    cover.style.setProperty('--tok-cover-ink-muted', resolved.binding.inkMuted);
+
+    cover.appendChild(el('div', 'tok-cover-spine'));
+    cover.appendChild(el('div', 'tok-cover-pages-edge'));
+
+    if (resolved.kind === 'real' && resolved.imageSrc) {
+      cover.classList.add('tok-book-cover-real');
+      const img = el('img', 'tok-cover-real-img', {
+        src: resolved.imageSrc,
+        alt: resolved.title,
+        referrerpolicy: 'no-referrer',
+        loading: 'lazy'
+      }) as HTMLImageElement;
+      img.addEventListener('error', () => {
+        img.remove();
+        this.renderTorahCoverFace(cover, resolved);
+      });
+      cover.appendChild(img);
+    } else {
+      this.renderTorahCoverFace(cover, resolved);
+    }
+
     open.appendChild(cover);
     const nameSpan = el('span', 'tok-book-name', undefined, title);
     open.appendChild(nameSpan);
-    open.appendChild(el('span', 'tok-book-meta', undefined, tf('welcomePagesCount', { n: rec.pages })));
-    if (rec.time) open.appendChild(el('span', 'tok-book-meta', undefined, rec.time));
+    const pagesText = typeof rec.pages === 'number' && Number.isFinite(rec.pages)
+      ? tf('welcomePagesCount', { n: rec.pages })
+      : '';
+    const metaText = [pagesText, rec.time].filter(Boolean).join(' · ');
+    if (metaText) {
+      open.appendChild(el('span', 'tok-book-meta', undefined, metaText));
+    }
     open.addEventListener('click', () => {
       this.hide();
       this.callbacks.onOpenProject(rec.path || rec.name);

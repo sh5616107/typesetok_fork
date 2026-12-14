@@ -13,7 +13,7 @@ use crate::geometry::{
     BreakToken, GlyphBox, LineBox, PageLayoutBox, PhysicalRect, PlacedImageBox, PlacedOrnamentBox,
     TextFrameBox, VisualLineRun, UNKNOWN_FONT,
 };
-use crate::hebrew_justify::HebrewJustifier;
+use crate::hebrew_justify::{HebrewJustificationParams, HebrewJustifier};
 use crate::knuth_plass::{KnuthPlassBreaker, LayoutItem, MeasureProfile};
 use crate::layout_classifier::DocumentClassifier;
 use crate::layout_family::LayoutFamily;
@@ -56,6 +56,10 @@ pub struct TypesettingEngineConfig {
     /// Extra vertical gap in points above each footnote paragraph after the first on a page.
     pub footnote_para_gap_pt: f32,
     pub masoretic_typography: crate::masoretic::MasoreticTypographyConfig,
+    pub optical_margin_enabled: bool,
+    pub sidenote_margin_side: tok_core::notes::SidenoteMarginSide,
+    pub hyphenation_policy: tok_core::styles::HyphenationPolicy,
+    pub justification: HebrewJustificationParams,
 }
 
 impl Default for TypesettingEngineConfig {
@@ -72,6 +76,10 @@ impl Default for TypesettingEngineConfig {
             footnote_gap_pt: 6.0,
             footnote_para_gap_pt: 0.0,
             masoretic_typography: crate::masoretic::MasoreticTypographyConfig::default(),
+            optical_margin_enabled: true,
+            sidenote_margin_side: tok_core::notes::SidenoteMarginSide::Outer,
+            hyphenation_policy: tok_core::styles::HyphenationPolicy::Off,
+            justification: HebrewJustificationParams::default(),
         }
     }
 }
@@ -183,6 +191,37 @@ impl TypesettingEngineConfig {
                 config.footnote_para_gap_pt = (fpg as f32).max(0.0);
             }
         }
+
+        let typo = root.metadata.typography_settings();
+        config.optical_margin_enabled = typo.optical_margin_enabled;
+        if !typo.masoretic_typography {
+            config.masoretic_typography.enable_contextual_alternates = false;
+            config
+                .masoretic_typography
+                .enable_rare_cantillation_alternates = false;
+            config.masoretic_typography.enable_poetic_accents_emet = false;
+            config.masoretic_typography.enable_inverted_nun_feature = false;
+        } else {
+            config.masoretic_typography.enable_contextual_alternates =
+                typo.masoretic_contextual_alternates;
+            config
+                .masoretic_typography
+                .enable_rare_cantillation_alternates = typo.masoretic_rare_cantillation;
+            config.masoretic_typography.enable_poetic_accents_emet = typo.masoretic_poetic_emet;
+            config.masoretic_typography.enable_inverted_nun_feature = typo.masoretic_inverted_nun;
+        }
+        config.sidenote_margin_side = typo.sidenote_margin_side;
+        config.hyphenation_policy = typo.hyphenation_policy;
+        let (min_sp, max_sp, doc_stretch, max_stretch, max_track, doc_letters) =
+            root.metadata.justification_settings();
+        config.justification = HebrewJustificationParams {
+            min_space_ratio: min_sp,
+            max_space_ratio: max_sp,
+            allow_ahalterm_stretch: doc_stretch,
+            max_ahalterm_stretch: max_stretch,
+            max_tracking_em: max_track,
+            allowed_letters: doc_letters,
+        };
 
         config
     }
@@ -455,6 +494,14 @@ impl TypesettingEngine {
             .cloned()
             .or_else(|| base_style.and_then(|s| s.last_line_constraint.clone()));
 
+        let _hyphen_policy = paragraph
+            .style_patches
+            .iter()
+            .filter_map(|p| p.hyphenation_policy)
+            .next_back()
+            .or_else(|| base_style.and_then(|s| s.hyphenation_policy))
+            .unwrap_or(tok_core::styles::HyphenationPolicy::Off);
+
         let mut effective_profile = profile.clone();
         if !effective_profile.last_line_constraint.is_active() {
             if let Some(ref llc_cfg) = llc_opt {
@@ -631,6 +678,7 @@ impl TypesettingEngine {
             font_size_pt,
             line_height_pt,
             Some(&self.config.masoretic_typography),
+            Some(&self.config.justification),
         )
     }
 
@@ -694,8 +742,11 @@ impl TypesettingEngine {
         let pad_x = 4.0_f32;
         let pad_y = 2.5_f32;
 
+        type BuiltTableRow = (f32, Vec<(usize, crate::geometry::PlacedTableCellBox)>, bool);
+        let mut built_rows: Vec<BuiltTableRow> = Vec::with_capacity(table.rows.len());
+
         for (r_idx, row) in table.rows.iter().enumerate() {
-            let mut cell_boxes = Vec::with_capacity(num_cols);
+            let mut cell_boxes: Vec<(usize, f32, f32, Vec<LineBox>)> = Vec::with_capacity(num_cols);
             let mut max_cell_h = line_height_pt.max(font_size_pt * 1.2);
 
             for (c_idx, cell) in row.cells.iter().enumerate() {
@@ -712,13 +763,15 @@ impl TypesettingEngine {
                 if covered_by_merge {
                     continue;
                 }
-                let col_span = table
+                let merge_opt = table
                     .merges
                     .iter()
-                    .find(|m| m.row == r_idx && m.col == c_idx)
+                    .find(|m| m.row == r_idx && m.col == c_idx);
+                let col_span = merge_opt
                     .map(|m| m.col_span.max(1))
                     .unwrap_or(1)
                     .min(num_cols - c_idx);
+                let row_span = merge_opt.map(|m| m.row_span.max(1)).unwrap_or(1);
                 let cell_w: f32 = col_widths[c_idx..c_idx + col_span].iter().sum();
                 let visual_col = if is_rtl {
                     num_cols - (c_idx + col_span)
@@ -758,6 +811,7 @@ impl TypesettingEngine {
                     font_size_pt,
                     line_height_pt,
                     masoretic_config,
+                    None,
                 );
                 let mut cy = pad_y;
                 for cl in &mut cell_lines {
@@ -769,40 +823,113 @@ impl TypesettingEngine {
                     cy += cl.height;
                 }
                 let content_h = (cy + pad_y).max(line_height_pt + 2.0 * pad_y);
-                if content_h > max_cell_h {
+                if row_span == 1 && content_h > max_cell_h {
                     max_cell_h = content_h;
                 }
-                cell_boxes.push((cell_x, cell_w, cell_lines));
+                cell_boxes.push((row_span, cell_x, cell_w, cell_lines));
             }
 
             let placed_cells = cell_boxes
                 .into_iter()
-                .map(|(cx, cw, clines)| crate::geometry::PlacedTableCellBox {
-                    rect: PhysicalRect::new(cx, 0.0, cw, max_cell_h),
-                    lines: clines,
-                    is_header: row.is_header,
+                .map(|(rspan, cx, cw, clines)| {
+                    (
+                        rspan,
+                        crate::geometry::PlacedTableCellBox {
+                            rect: PhysicalRect::new(cx, 0.0, cw, max_cell_h),
+                            lines: clines,
+                            is_header: row.is_header,
+                        },
+                    )
                 })
                 .collect();
 
-            let row_box = crate::geometry::PlacedTableRowBox {
-                rect: PhysicalRect::new(0.0, 0.0, max_width_pt, max_cell_h),
-                cells: placed_cells,
-                rules: table.rules,
-                col_xs: col_xs.clone(),
-                is_header: row.is_header,
-                draw_top_rule: r_idx == 0,
-            };
+            built_rows.push((max_cell_h, placed_cells, row.is_header));
+        }
 
-            lines.push(LineBox {
-                line_index: lines.len(),
-                paragraph_id: Some(paragraph.id),
-                baseline_y: max_cell_h,
-                height: max_cell_h,
-                width: max_width_pt,
-                is_rtl,
-                table_row: Some(row_box),
-                ..Default::default()
-            });
+        // Pass 2: stretch row_span > 1 cell rects across all spanned rows and emit LineBoxes.
+        let row_heights: Vec<f32> = built_rows.iter().map(|(h, _, _)| *h).collect();
+        for (r_idx, (row_h, cells_with_span, is_header)) in built_rows.into_iter().enumerate() {
+            let has_multi_row_span = cells_with_span.iter().any(|(rs, _)| *rs > 1);
+            let placed_cells: Vec<crate::geometry::PlacedTableCellBox> = cells_with_span
+                .into_iter()
+                .map(|(rspan, mut cell)| {
+                    if rspan > 1 {
+                        let end_r = (r_idx + rspan).min(row_heights.len());
+                        let spanned_h: f32 = row_heights[r_idx..end_r].iter().sum();
+                        cell.rect.height = cell.rect.height.max(spanned_h);
+                    }
+                    cell
+                })
+                .collect();
+
+            let max_sub_lines = placed_cells
+                .iter()
+                .map(|c| c.lines.len())
+                .max()
+                .unwrap_or(0);
+            if table.allow_row_split && !has_multi_row_span && max_sub_lines > 1 {
+                for slice_idx in 0..max_sub_lines {
+                    let mut slice_h = line_height_pt;
+                    for cell in &placed_cells {
+                        if let Some(cl) = cell.lines.get(slice_idx) {
+                            slice_h = slice_h.max(cl.height);
+                        }
+                    }
+                    let slice_cells: Vec<crate::geometry::PlacedTableCellBox> = placed_cells
+                        .iter()
+                        .map(|cell| {
+                            let mut sub_lines = Vec::new();
+                            if let Some(cl) = cell.lines.get(slice_idx) {
+                                let mut cl_adj = cl.clone();
+                                cl_adj.baseline_y = cl_adj.height;
+                                sub_lines.push(cl_adj);
+                            }
+                            crate::geometry::PlacedTableCellBox {
+                                rect: PhysicalRect::new(cell.rect.x, 0.0, cell.rect.width, slice_h),
+                                lines: sub_lines,
+                                is_header,
+                            }
+                        })
+                        .collect();
+                    let row_box = crate::geometry::PlacedTableRowBox {
+                        rect: PhysicalRect::new(0.0, 0.0, max_width_pt, slice_h),
+                        cells: slice_cells,
+                        rules: table.rules,
+                        col_xs: col_xs.clone(),
+                        is_header,
+                        draw_top_rule: r_idx == 0 && slice_idx == 0,
+                    };
+                    lines.push(LineBox {
+                        line_index: lines.len(),
+                        paragraph_id: Some(paragraph.id),
+                        baseline_y: slice_h,
+                        height: slice_h,
+                        width: max_width_pt,
+                        is_rtl,
+                        table_row: Some(row_box),
+                        ..Default::default()
+                    });
+                }
+            } else {
+                let row_box = crate::geometry::PlacedTableRowBox {
+                    rect: PhysicalRect::new(0.0, 0.0, max_width_pt, row_h),
+                    cells: placed_cells,
+                    rules: table.rules,
+                    col_xs: col_xs.clone(),
+                    is_header,
+                    draw_top_rule: r_idx == 0,
+                };
+                lines.push(LineBox {
+                    line_index: lines.len(),
+                    paragraph_id: Some(paragraph.id),
+                    baseline_y: row_h,
+                    height: row_h,
+                    width: max_width_pt,
+                    is_rtl,
+                    table_row: Some(row_box),
+                    ..Default::default()
+                });
+            }
         }
     }
 
@@ -959,6 +1086,7 @@ impl TypesettingEngine {
             font_size_pt,
             line_height_pt,
             None,
+            None,
         )
     }
 
@@ -1028,6 +1156,7 @@ impl TypesettingEngine {
         Some(p)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn typeset_with_session_shaped_full(
         session: &ShapingSession<'_>,
         paragraph: &ParagraphNode,
@@ -1036,6 +1165,7 @@ impl TypesettingEngine {
         font_size_pt: f32,
         line_height_pt: f32,
         masoretic_config: Option<&crate::masoretic::MasoreticTypographyConfig>,
+        justification_params: Option<&HebrewJustificationParams>,
     ) -> Vec<LineBox> {
         let bold_opening;
         let paragraph = match Self::with_bold_opening_word(paragraph, base_style) {
@@ -1077,11 +1207,17 @@ impl TypesettingEngine {
         } else {
             DEFAULT_FONT_SIZE_PT
         };
-        let line_height = if line_height_pt.is_finite() && line_height_pt > 0.0 {
+        let manual_leading = paragraph
+            .overrides
+            .as_ref()
+            .map(|o| o.manual_leading_offset_pt)
+            .unwrap_or(0.0);
+        let line_height = (if line_height_pt.is_finite() && line_height_pt > 0.0 {
             line_height_pt
         } else {
             font_size * 1.3
-        };
+        } + manual_leading)
+            .max(font_size * 0.8);
 
         let om_opt = paragraph
             .style_patches
@@ -1116,6 +1252,14 @@ impl TypesettingEngine {
             .next_back()
             .cloned()
             .or_else(|| base_style.and_then(|s| s.last_line_constraint.clone()));
+
+        let hyphen_policy = paragraph
+            .style_patches
+            .iter()
+            .filter_map(|p| p.hyphenation_policy)
+            .next_back()
+            .or_else(|| base_style.and_then(|s| s.hyphenation_policy))
+            .unwrap_or(tok_core::styles::HyphenationPolicy::Off);
 
         let mut effective_profile = profile.clone();
         if !effective_profile.last_line_constraint.is_active() {
@@ -1361,8 +1505,12 @@ impl TypesettingEngine {
                 // A span asking for another family (or bold) is shaped with that font: the
                 // glyph ids must belong to the font the run is tagged with, or the PDF draws
                 // them with the wrong font and the text comes out as garbage.
-                let requested_family: Option<String> = span_opt
-                    .filter(|sp| sp.format.font_family.is_some() || sp.format.font_weight.is_some())
+                let (requested_family, matched_true_italic): (Option<String>, bool) = span_opt
+                    .filter(|sp| {
+                        sp.format.font_family.is_some()
+                            || sp.format.font_weight.is_some()
+                            || sp.format.italic == Some(true)
+                    })
                     .and_then(|sp| {
                         let fam = sp
                             .format
@@ -1370,52 +1518,134 @@ impl TypesettingEngine {
                             .as_deref()
                             .or(base_style.map(|s| s.font_family.as_str()))
                             .or(paragraph_family.as_deref())?;
-                        Some(session.face_for(fam, run_weight))
-                    });
+                        Some(session.face_for_style(fam, run_weight, run_italic))
+                    })
+                    .map_or((None, false), |(face, is_true)| (Some(face), is_true));
+                let synthetic_italic = run_italic && !matched_true_italic;
                 let shaper: &ShapingSession<'_> = match requested_family {
                     Some(fam) if Some(&fam) != paragraph_family.as_ref() => span_sessions
                         .entry(fam)
                         .or_insert_with_key(|fam| session.sibling(fam)),
                     _ => session,
                 };
-                let (mut run, choice) = shaper.shape_with_features(
-                    run_text,
-                    run_font_size,
-                    level % 2 == 1,
-                    &extra_features,
-                );
-                let tracking_pt = tracking_em * run_font_size;
-                if tracking_pt.abs() > 0.0001 {
-                    let mut added_w = 0.0_f32;
-                    for g in &mut run.glyphs {
-                        if g.x_advance > 0.0 {
-                            let delta = tracking_pt.max(-g.x_advance * 0.5);
-                            g.x_advance += delta;
-                            added_w += delta;
+                let hyph_pts = if hyphen_policy != tok_core::styles::HyphenationPolicy::Off
+                    && !run_text.contains(LINE_BREAK)
+                {
+                    crate::hyphenation::find_hyphenation_points(run_text, hyphen_policy)
+                } else {
+                    Vec::new()
+                };
+
+                if hyph_pts.is_empty() {
+                    let (mut run, choice) = shaper.shape_with_features(
+                        run_text,
+                        run_font_size,
+                        level % 2 == 1,
+                        &extra_features,
+                    );
+                    let tracking_pt = tracking_em * run_font_size;
+                    if tracking_pt.abs() > 0.0001 {
+                        let mut added_w = 0.0_f32;
+                        for g in &mut run.glyphs {
+                            if g.x_advance > 0.0 {
+                                let delta = tracking_pt.max(-g.x_advance * 0.5);
+                                g.x_advance += delta;
+                                added_w += delta;
+                            }
                         }
+                        run.total_width_pt = (run.total_width_pt + added_w).max(0.0);
                     }
-                    run.total_width_pt = (run.total_width_pt + added_w).max(0.0);
+                    for g in &mut run.glyphs {
+                        g.cluster += run_start as u32;
+                        g.y_offset += baseline_shift;
+                    }
+                    let resolved_family_owned = shaper.family_of(choice).map(ToString::to_string);
+                    items.push(LayoutItem::Box {
+                        width: run.total_width_pt,
+                        text: text[run_start..run_end].to_string(),
+                        glyphs: run.glyphs,
+                    });
+                    meta.push(ItemMeta {
+                        level,
+                        font: font_slot(&mut fonts, resolved_family_owned.as_deref()),
+                        offset: run_start as u32,
+                        font_size: run_font_size,
+                        color_index: run_color_index,
+                        underline: run_underline,
+                        italic: synthetic_italic,
+                        font_weight: run_weight,
+                    });
+                } else {
+                    let mut seg_start = 0usize;
+                    let mut split_points: Vec<(
+                        usize,
+                        Option<crate::hyphenation::HyphenationPoint>,
+                    )> = hyph_pts.iter().map(|&p| (p.byte_offset, Some(p))).collect();
+                    split_points.push((run_text.len(), None));
+
+                    for (seg_end, pt_opt) in split_points {
+                        if seg_end <= seg_start {
+                            continue;
+                        }
+                        let raw_seg = &run_text[seg_start..seg_end];
+                        let clean_seg = raw_seg.trim_end_matches('\u{00AD}');
+                        let (mut run, choice) = shaper.shape_with_features(
+                            clean_seg,
+                            run_font_size,
+                            level % 2 == 1,
+                            &extra_features,
+                        );
+                        let tracking_pt = tracking_em * run_font_size;
+                        if tracking_pt.abs() > 0.0001 {
+                            let mut added_w = 0.0_f32;
+                            for g in &mut run.glyphs {
+                                if g.x_advance > 0.0 {
+                                    let delta = tracking_pt.max(-g.x_advance * 0.5);
+                                    g.x_advance += delta;
+                                    added_w += delta;
+                                }
+                            }
+                            run.total_width_pt = (run.total_width_pt + added_w).max(0.0);
+                        }
+                        for g in &mut run.glyphs {
+                            g.cluster += (run_start + seg_start) as u32;
+                            g.y_offset += baseline_shift;
+                        }
+                        let resolved_family_owned =
+                            shaper.family_of(choice).map(ToString::to_string);
+                        let seg_meta = ItemMeta {
+                            level,
+                            font: font_slot(&mut fonts, resolved_family_owned.as_deref()),
+                            offset: (run_start + seg_start) as u32,
+                            font_size: run_font_size,
+                            color_index: run_color_index,
+                            underline: run_underline,
+                            italic: synthetic_italic,
+                            font_weight: run_weight,
+                        };
+                        items.push(LayoutItem::Box {
+                            width: run.total_width_pt,
+                            text: clean_seg.to_string(),
+                            glyphs: run.glyphs,
+                        });
+                        meta.push(seg_meta);
+
+                        if let Some(pt) = pt_opt {
+                            let hyph_w = if pt.needs_hyphen_glyph {
+                                shaper.shape("-", run_font_size, false).0.total_width_pt
+                            } else {
+                                0.0
+                            };
+                            items.push(LayoutItem::Penalty {
+                                width: hyph_w,
+                                penalty: pt.penalty,
+                                flagged: true,
+                            });
+                            meta.push(seg_meta);
+                        }
+                        seg_start = seg_end;
+                    }
                 }
-                for g in &mut run.glyphs {
-                    g.cluster += run_start as u32;
-                    g.y_offset += baseline_shift;
-                }
-                let resolved_family_owned = shaper.family_of(choice).map(ToString::to_string);
-                items.push(LayoutItem::Box {
-                    width: run.total_width_pt,
-                    text: text[run_start..run_end].to_string(),
-                    glyphs: run.glyphs,
-                });
-                meta.push(ItemMeta {
-                    level,
-                    font: font_slot(&mut fonts, resolved_family_owned.as_deref()),
-                    offset: run_start as u32,
-                    font_size: run_font_size,
-                    color_index: run_color_index,
-                    underline: run_underline,
-                    italic: run_italic,
-                    font_weight: run_weight,
-                });
                 run_start = run_end;
             }
         };
@@ -1450,6 +1680,37 @@ impl TypesettingEngine {
             push_word(start, end, if brk { None } else { gap }, brk);
         }
 
+        // Enforce LayoutLockOverrides::locked_line_breaks by injecting forced break penalties
+        if let Some(ref ov) = paragraph.overrides {
+            if !ov.locked_line_breaks.is_empty() {
+                let mut locked_bytes: Vec<usize> = ov
+                    .locked_line_breaks
+                    .iter()
+                    .filter_map(|&ch_off| text.char_indices().nth(ch_off).map(|(b, _)| b))
+                    .collect();
+                locked_bytes.sort_unstable();
+                locked_bytes.dedup();
+                for lb in locked_bytes.into_iter().rev() {
+                    if let Some(insert_idx) = meta.iter().position(|m| m.offset as usize >= lb) {
+                        if insert_idx > 0
+                            && !matches!(items.get(insert_idx - 1), Some(LayoutItem::Penalty { penalty, .. }) if *penalty <= KnuthPlassBreaker::FORCED_BREAK_PENALTY)
+                        {
+                            items.insert(
+                                insert_idx,
+                                LayoutItem::Penalty {
+                                    width: 0.0,
+                                    penalty: KnuthPlassBreaker::FORCED_BREAK_PENALTY,
+                                    flagged: false,
+                                },
+                            );
+                            let m_clone = meta[insert_idx];
+                            meta.insert(insert_idx, m_clone);
+                        }
+                    }
+                }
+            }
+        }
+
         // Forced break at end of paragraph
         items.push(LayoutItem::Penalty {
             width: 0.0,
@@ -1468,13 +1729,19 @@ impl TypesettingEngine {
         });
 
         // Apply start/end indents and first-line indent to the measure profile.
-        if indent_start_pt.abs() > 0.001 || indent_end_pt.abs() > 0.001 {
+        let list_indent_pt = paragraph
+            .list
+            .as_ref()
+            .map(|l| (f32::from(l.level) + 1.0) * l.indent_pt.max(12.0))
+            .unwrap_or(0.0);
+        let effective_indent_start = indent_start_pt + list_indent_pt;
+        if effective_indent_start.abs() > 0.001 || indent_end_pt.abs() > 0.001 {
             let x_shift = if is_rtl {
                 indent_end_pt
             } else {
-                indent_start_pt
+                effective_indent_start
             };
-            let total_indent = indent_start_pt + indent_end_pt;
+            let total_indent = effective_indent_start + indent_end_pt;
             for (w, off) in effective_profile
                 .widths
                 .iter_mut()
@@ -1546,6 +1813,12 @@ impl TypesettingEngine {
         }
 
         // 3. Run Knuth-Plass global line breaker matching the profile
+        if let Some(ref om_cfg) = om_opt {
+            if om_cfg.enabled {
+                effective_profile.optical_margin = Some((om_cfg.clone(), font_size, is_rtl));
+            }
+        }
+        effective_profile.hz_glyph_scaling = Some((0.98, 1.02));
         let mut spans = KnuthPlassBreaker::break_paragraph_spans_with_profile(
             &items,
             &effective_profile,
@@ -1616,8 +1889,20 @@ impl TypesettingEngine {
                 && span.end > span.start
                 && matches!(items.get(span.end - 1), Some(LayoutItem::Penalty { penalty, .. })
                     if *penalty <= KnuthPlassBreaker::FORCED_BREAK_PENALTY);
+            let trailing_hyphen_idx = if span.end > span.start
+                && matches!(
+                    items.get(span.end - 1),
+                    Some(LayoutItem::Penalty { width, flagged: true, .. }) if *width > 0.0
+                ) {
+                Some(span.end - 1)
+            } else {
+                None
+            };
             let logical: Vec<(u8, usize)> = (span.start..span.end)
-                .filter(|&i| !matches!(items[i], LayoutItem::Penalty { .. }))
+                .filter(|&i| {
+                    !matches!(items[i], LayoutItem::Penalty { .. })
+                        || Some(i) == trailing_hyphen_idx
+                })
                 .map(|i| (meta[i].level, i))
                 .collect();
 
@@ -1628,6 +1913,11 @@ impl TypesettingEngine {
                 let run_text = match &items[i] {
                     LayoutItem::Box { text, .. } => text.as_str(),
                     LayoutItem::Glue { .. } => " ",
+                    LayoutItem::Penalty {
+                        width,
+                        flagged: true,
+                        ..
+                    } if *width > 0.0 && Some(i) == trailing_hyphen_idx => "-",
                     LayoutItem::Penalty { .. } => continue,
                 };
                 line_text.push_str(run_text);
@@ -1706,6 +1996,21 @@ impl TypesettingEngine {
                         glyph_italics.push(meta[i].italic);
                         glyph_weights.push(meta[i].font_weight);
                     }
+                    LayoutItem::Penalty {
+                        width,
+                        flagged: true,
+                        ..
+                    } if *width > 0.0 && Some(i) == trailing_hyphen_idx => {
+                        let hyph_run = session.shape("-", meta[i].font_size, false).0;
+                        let n = hyph_run.glyphs.len();
+                        line_glyphs.extend(hyph_run.glyphs);
+                        glyph_fonts.extend(std::iter::repeat_n(meta[i].font, n));
+                        glyph_sizes.extend(std::iter::repeat_n(meta[i].font_size, n));
+                        glyph_colors.extend(std::iter::repeat_n(meta[i].color_index, n));
+                        glyph_underlines.extend(std::iter::repeat_n(meta[i].underline, n));
+                        glyph_italics.extend(std::iter::repeat_n(meta[i].italic, n));
+                        glyph_weights.extend(std::iter::repeat_n(meta[i].font_weight, n));
+                    }
                     LayoutItem::Penalty { .. } => {}
                 }
             }
@@ -1743,13 +2048,16 @@ impl TypesettingEngine {
                     protrusion,
                 );
 
+            let mut just_params = justification_params.cloned().unwrap_or_default();
+            just_params.allow_ahalterm_stretch =
+                allow_ahalterm_stretch && just_params.allow_ahalterm_stretch;
             let mut justified = if is_justified_line {
-                HebrewJustifier::justify_line_opts(
+                HebrewJustifier::justify_line_with_params(
                     line_glyphs,
                     justified_target,
                     font_size,
                     false,
-                    allow_ahalterm_stretch,
+                    &just_params,
                 )
             } else {
                 HebrewJustifier::justify_line(line_glyphs, target_w, font_size, true)
@@ -1852,7 +2160,7 @@ impl TypesettingEngine {
                     let fake_bold = glyph_weights[gi] >= tok_core::styles::FONT_WEIGHT_BOLD - 100
                         && fonts
                             .get(usize::from(font_index))
-                            .is_some_and(|f| !f.to_ascii_lowercase().ends_with("bold"));
+                            .is_some_and(|f| !f.to_ascii_lowercase().contains("bold"));
                     let b = GlyphBox {
                         glyph_id: g.glyph_id,
                         cluster: g.cluster,
@@ -1896,6 +2204,59 @@ impl TypesettingEngine {
                 table_row: None,
                 inline_image: None,
             });
+        }
+
+        if let Some(ref list) = paragraph.list {
+            if let Some(first_line) = result_lines.first_mut() {
+                let marker = match list.kind {
+                    tok_core::model::ListKind::Bullet => list
+                        .custom_bullet
+                        .clone()
+                        .unwrap_or_else(|| "•".to_string()),
+                    tok_core::model::ListKind::Decimal => format!("{}.", list.item_index.max(1)),
+                    tok_core::model::ListKind::HebrewLetters
+                    | tok_core::model::ListKind::HebrewGematria => {
+                        format!(
+                            "{}.",
+                            crate::gematria::GematriaEngine::to_hebrew_numeral(
+                                list.item_index.max(1)
+                            )
+                        )
+                    }
+                };
+                let (marker_run, _) = session.shape(&marker, font_size, is_rtl);
+                let marker_x = if is_rtl {
+                    first_line.x_offset + first_line.width + 6.0
+                } else {
+                    (first_line.x_offset - marker_run.total_width_pt - 6.0).max(0.0)
+                };
+                let mut mx = marker_x;
+                let mut marker_glyphs: Vec<GlyphBox> = marker_run
+                    .glyphs
+                    .into_iter()
+                    .map(|g| {
+                        let gb = GlyphBox {
+                            glyph_id: g.glyph_id,
+                            cluster: 0,
+                            x: mx + g.x_offset,
+                            y: g.y_offset,
+                            width: g.x_advance,
+                            height: font_size,
+                            character: g.character,
+                            font_index: 0,
+                            color_index: 0,
+                            underline: false,
+                            italic: false,
+                            fake_bold: false,
+                            stretch: 0.0,
+                        };
+                        mx += g.x_advance;
+                        gb
+                    })
+                    .collect();
+                marker_glyphs.append(&mut first_line.glyphs);
+                first_line.glyphs = marker_glyphs;
+            }
         }
 
         Self::append_attachment_lines(
@@ -2046,11 +2407,154 @@ impl TypesettingEngine {
             self.typeset_document_internal(doc)
         };
         Self::apply_page_numbering_settings(doc, &mut pages);
+        self.append_endnotes_pages(doc, &mut pages);
         Self::resolve_running_headers(doc, &mut pages);
+        self.rebreak_around_floating_images(doc, &mut pages);
         Self::apply_image_text_wrapping(&mut pages);
         Self::repeat_table_headers_on_pages(&mut pages);
         crate::sidenotes::attach_sidenotes_to_pages(self, doc, &mut pages);
         pages
+    }
+
+    fn append_endnotes_pages(&self, doc: &DocumentRoot, pages: &mut Vec<PageLayoutBox>) {
+        use tok_core::header::NotePlacement;
+
+        let endnote_apps: Vec<_> = doc
+            .apparatuses()
+            .into_iter()
+            .filter(|a| {
+                matches!(
+                    a.placement,
+                    NotePlacement::EndOfSection | NotePlacement::EndOfBook
+                )
+            })
+            .collect();
+        if endnote_apps.is_empty() {
+            return;
+        }
+
+        let is_rtl = doc.metadata.progression == tok_core::styles::Progression::Rtl;
+        let content_w =
+            (self.config.page_width_pt - self.config.margin_inner_pt - self.config.margin_outer_pt)
+                .max(60.0);
+        let content_h =
+            (self.config.page_height_pt - self.config.margin_top_pt - self.config.margin_bottom_pt)
+                .max(60.0);
+
+        for app in &endnote_apps {
+            let flow_id = app.flow_id.as_deref().unwrap_or(&app.id);
+            let mut note_paras: Vec<&ParagraphNode> = Vec::new();
+            for sec in &doc.sections {
+                for flow in &sec.flows {
+                    if flow.id.0 == flow_id {
+                        note_paras.extend(flow.paragraphs.iter());
+                    }
+                }
+            }
+            if note_paras.is_empty() {
+                continue;
+            }
+
+            let title = app
+                .title
+                .clone()
+                .unwrap_or_else(|| "הערות סיום".to_string());
+            let title_style = tok_core::styles::ParagraphStyle {
+                id: "endnotes-title".into(),
+                name: "Endnotes Title".into(),
+                font_family: app
+                    .font_family
+                    .clone()
+                    .unwrap_or_else(|| "Frank Ruhl Libre".to_string()),
+                font_size_pt: 14.0,
+                line_height_pt: 20.0,
+                font_weight: tok_core::styles::FONT_WEIGHT_BOLD,
+                alignment: tok_core::styles::TextAlignment::Center,
+                ..Default::default()
+            };
+            let title_para = ParagraphNode::new(
+                tok_core::id::FractionalIndex::initial(),
+                "endnotes-title",
+                &title,
+            );
+            let mut all_lines = self.typeset_paragraph_shaped_with_style(
+                &title_para,
+                Some(&title_style),
+                &title_style.font_family,
+                &MeasureProfile::uniform(content_w),
+                title_style.font_size_pt,
+                title_style.line_height_pt,
+            );
+
+            let note_family = app
+                .font_family
+                .clone()
+                .unwrap_or_else(|| "Frank Ruhl Libre".to_string());
+            let note_size = app.font_size_pt.unwrap_or(9.5);
+            let note_lh = app.line_height_pt.unwrap_or(note_size * 1.35);
+
+            for (idx, np) in note_paras.iter().enumerate() {
+                let marker = app.format_marker(idx + 1);
+                let mut prefixed = (*np).clone();
+                prefixed.text = format!("{} {}", marker, np.text);
+                let mut nl = self.typeset_paragraph_shaped_with_style(
+                    &prefixed,
+                    doc.paragraph_styles.iter().find(|s| s.id == np.style_id),
+                    &note_family,
+                    &MeasureProfile::uniform(content_w),
+                    note_size,
+                    note_lh,
+                );
+                all_lines.append(&mut nl);
+            }
+
+            let mut cur_y = 0.0_f32;
+            let mut page_lines: Vec<LineBox> = Vec::new();
+            let flush_page = |lines_buf: Vec<LineBox>, pages_out: &mut Vec<PageLayoutBox>| {
+                let page_idx = pages_out.len();
+                let side = if page_idx.is_multiple_of(2) {
+                    SpreadSide::Recto
+                } else {
+                    SpreadSide::Verso
+                };
+                let rect = self.content_rect_for_side(side);
+                let frame = TextFrameBox {
+                    frame_id: format!("frame_{}_{}", page_idx + 1, flow_id),
+                    flow_id: flow_id.to_string(),
+                    rect,
+                    lines: lines_buf,
+                };
+                let gem = crate::gematria::GematriaEngine::to_hebrew_numeral(page_idx + 1);
+                let p = PageLayoutBox::new(
+                    page_idx,
+                    gem,
+                    PhysicalRect::new(
+                        0.0,
+                        0.0,
+                        self.config.page_width_pt,
+                        self.config.page_height_pt,
+                    ),
+                    vec![frame],
+                    None,
+                );
+                pages_out.push(p);
+            };
+
+            for mut line in all_lines {
+                if cur_y + line.height > content_h && !page_lines.is_empty() {
+                    let taken = std::mem::take(&mut page_lines);
+                    flush_page(taken, pages);
+                    cur_y = 0.0;
+                }
+                cur_y += line.height;
+                line.baseline_y = cur_y;
+                line.is_rtl = is_rtl;
+                page_lines.push(line);
+            }
+            if !page_lines.is_empty() {
+                flush_page(page_lines, pages);
+            }
+        }
     }
 
     fn repeat_table_headers_on_pages(pages: &mut [PageLayoutBox]) {
@@ -2067,7 +2571,8 @@ impl TypesettingEngine {
                     }
                 }
                 if let Some(first_line) = frame.lines.first() {
-                    if let (Some(pid), Some(row)) = (first_line.paragraph_id, &first_line.table_row) {
+                    if let (Some(pid), Some(row)) = (first_line.paragraph_id, &first_line.table_row)
+                    {
                         if !row.is_header {
                             if let Some(hdr) = table_headers.get(&pid) {
                                 let hdr_h = hdr.height;
@@ -2087,6 +2592,192 @@ impl TypesettingEngine {
         }
     }
 
+    /// Computes a [`MeasureProfile`] from floating-image exclusion zones before line breaking
+    /// so Knuth-Plass adjusts line widths around floating objects during pagination.
+    pub fn compute_exclusion_measure_profile(
+        base_width: f32,
+        base_x: f32,
+        start_y: f32,
+        line_height_pt: f32,
+        max_lines: usize,
+        exclusion_zones: &[(f32, f32, f32, f32)], // (top, bottom, left, right)
+    ) -> MeasureProfile {
+        if exclusion_zones.is_empty() || max_lines == 0 || line_height_pt <= 0.0 {
+            return MeasureProfile::uniform(base_width);
+        }
+        let mut widths = Vec::with_capacity(max_lines);
+        let mut offsets = Vec::with_capacity(max_lines);
+        let frame_right = base_x + base_width;
+        for line_idx in 0..max_lines {
+            let ly0 = start_y + (line_idx as f32) * line_height_pt;
+            let ly1 = ly0 + line_height_pt;
+            let mut avail_left = base_x;
+            let mut avail_right = frame_right;
+            for &(zt, zb, zl, zr) in exclusion_zones {
+                if ly1 > zt && ly0 < zb {
+                    let left_space = (zl - avail_left).max(0.0);
+                    let right_space = (avail_right - zr).max(0.0);
+                    if left_space >= right_space {
+                        avail_right = avail_right.min(zl);
+                    } else {
+                        avail_left = avail_left.max(zr);
+                    }
+                }
+            }
+            let w = (avail_right - avail_left).max(36.0);
+            widths.push(w);
+            offsets.push((avail_left - base_x).max(0.0));
+        }
+        MeasureProfile::from_widths(widths, true).with_offsets(offsets)
+    }
+
+    fn rebreak_around_floating_images(&self, doc: &DocumentRoot, pages: &mut [PageLayoutBox]) {
+        use std::collections::HashMap;
+        use tok_core::model::ImageWrapMode;
+
+        let mut para_map: HashMap<tok_core::id::NodeId, &tok_core::model::ParagraphNode> =
+            HashMap::new();
+        for sec in &doc.sections {
+            for flow in &sec.flows {
+                for p in &flow.paragraphs {
+                    para_map.insert(p.id, p);
+                }
+            }
+        }
+
+        for page in pages.iter_mut() {
+            let zones: Vec<(f32, f32, f32, f32, ImageWrapMode)> = page
+                .images
+                .iter()
+                .filter(|img| {
+                    !matches!(
+                        img.wrap_mode,
+                        ImageWrapMode::Inline | ImageWrapMode::TopAndBottom
+                    )
+                })
+                .map(|img| {
+                    let pad = img.standoff_pt.max(0.0);
+                    (
+                        img.rect.y - pad,
+                        img.rect.y + img.rect.height + pad,
+                        img.rect.x - pad,
+                        img.rect.x + img.rect.width + pad,
+                        img.wrap_mode,
+                    )
+                })
+                .collect();
+            if zones.is_empty() {
+                continue;
+            }
+
+            for frame in &mut page.frames {
+                if frame.lines.is_empty() {
+                    continue;
+                }
+                let frame_left = frame.rect.x;
+                let frame_right = frame.rect.x + frame.rect.width;
+
+                // Group contiguous line indices belonging to the same paragraph that overlaps a zone.
+                let mut idx = 0usize;
+                let mut new_lines: Vec<LineBox> = Vec::with_capacity(frame.lines.len());
+                while idx < frame.lines.len() {
+                    let pid_opt = frame.lines[idx].paragraph_id;
+                    let mut end = idx + 1;
+                    while end < frame.lines.len() && frame.lines[end].paragraph_id == pid_opt {
+                        end += 1;
+                    }
+                    let slice = &frame.lines[idx..end];
+                    let overlaps_zone = slice.iter().any(|line| {
+                        if line.inline_image.is_some() || line.table_row.is_some() {
+                            return false;
+                        }
+                        let lt = frame.rect.y + line.baseline_y - line.height;
+                        let lb = frame.rect.y + line.baseline_y;
+                        zones.iter().any(|&(zt, zb, _, _, _)| lb > zt && lt < zb)
+                    });
+
+                    if overlaps_zone {
+                        if let Some(para) = pid_opt.and_then(|pid| para_map.get(&pid).copied()) {
+                            let base_style =
+                                doc.paragraph_styles.iter().find(|s| s.id == para.style_id);
+                            let eff = para.effective_style(&doc.paragraph_styles);
+                            let line_h = eff.line_height_pt.max(1.0);
+                            let start_y = slice[0].baseline_y - line_h;
+                            let est_lines = (slice.len() * 2).max(8);
+                            let mut widths = Vec::with_capacity(est_lines);
+                            let mut offsets = Vec::with_capacity(est_lines);
+
+                            for l_idx in 0..est_lines {
+                                let lt = frame.rect.y + start_y + l_idx as f32 * line_h;
+                                let lb = lt + line_h;
+                                let mut w = frame.rect.width;
+                                let mut off = 0.0_f32;
+                                for &(zt, zb, zl, zr, mode) in &zones {
+                                    if lb <= zt || lt >= zb {
+                                        continue;
+                                    }
+                                    let wrap_on_left = match mode {
+                                        ImageWrapMode::WrapLeft => true,
+                                        ImageWrapMode::WrapRight => false,
+                                        _ => (zl - frame_left) < (frame_right - zr),
+                                    };
+                                    if wrap_on_left {
+                                        let shift = (zr - frame_left).max(0.0);
+                                        off = off.max(shift);
+                                        w = (frame.rect.width - off).max(20.0);
+                                    } else {
+                                        let avail = (zl - frame_left).max(20.0);
+                                        w = w.min(avail);
+                                    }
+                                }
+                                widths.push(w);
+                                offsets.push(off);
+                            }
+
+                            let profile = MeasureProfile {
+                                widths,
+                                offsets,
+                                repeat_last: true,
+                                last_line_constraint:
+                                    crate::knuth_plass::LastLineConstraint::default(),
+                                optical_margin: None,
+                                hz_glyph_scaling: None,
+                            };
+                            let family = self
+                                .font_manager
+                                .face_for(&eff.font_family, eff.font_weight);
+                            let session = self.font_manager.session(&family);
+                            let rebroken = Self::typeset_with_session_shaped_full(
+                                &session,
+                                para,
+                                base_style,
+                                &profile,
+                                eff.font_size_pt,
+                                eff.line_height_pt,
+                                Some(&self.config.masoretic_typography),
+                                Some(&self.config.justification),
+                            );
+                            if !rebroken.is_empty() {
+                                let mut cur_base = slice[0].baseline_y;
+                                for mut nl in rebroken {
+                                    nl.baseline_y = cur_base;
+                                    cur_base += line_h;
+                                    new_lines.push(nl);
+                                }
+                                idx = end;
+                                continue;
+                            }
+                        }
+                    }
+
+                    new_lines.extend_from_slice(slice);
+                    idx = end;
+                }
+                frame.lines = new_lines;
+            }
+        }
+    }
+
     fn apply_image_text_wrapping(pages: &mut [PageLayoutBox]) {
         use tok_core::model::ImageWrapMode;
 
@@ -2095,7 +2786,10 @@ impl TypesettingEngine {
                 continue;
             }
             for img in &page.images {
-                if matches!(img.wrap_mode, ImageWrapMode::Inline | ImageWrapMode::TopAndBottom) {
+                if matches!(
+                    img.wrap_mode,
+                    ImageWrapMode::Inline | ImageWrapMode::TopAndBottom
+                ) {
                     continue;
                 }
                 let pad = img.standoff_pt.max(0.0);
@@ -2203,14 +2897,16 @@ impl TypesettingEngine {
                     _ => default,
                 }
             };
-            let parse_folio = |key: &str, default: HeaderFolioPosition| {
-                match rh.get(key).and_then(|v| v.as_str()).unwrap_or("") {
-                    "OuterMargin" => HeaderFolioPosition::OuterMargin,
-                    "InnerSpine" => HeaderFolioPosition::InnerSpine,
-                    "Centered" => HeaderFolioPosition::Centered,
-                    "Omit" => HeaderFolioPosition::Omit,
-                    _ => default,
-                }
+            let parse_folio = |key: &str, default: HeaderFolioPosition| match rh
+                .get(key)
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+            {
+                "OuterMargin" => HeaderFolioPosition::OuterMargin,
+                "InnerSpine" => HeaderFolioPosition::InnerSpine,
+                "Centered" => HeaderFolioPosition::Centered,
+                "Omit" => HeaderFolioPosition::Omit,
+                _ => default,
             };
             cfg.recto_rule = parse_rule("rectoRule", "rectoStatic", cfg.recto_rule);
             cfg.verso_rule = parse_rule("versoRule", "versoStatic", cfg.verso_rule);
@@ -2233,7 +2929,7 @@ impl TypesettingEngine {
             .as_ref()
             .and_then(|s| s.get("runningHeaderEnabled"))
             .and_then(|v| v.as_bool())
-            .unwrap_or(false);
+            .unwrap_or(true);
         if !enabled {
             return;
         }
@@ -2772,6 +3468,7 @@ impl TypesettingEngine {
                             font_size,
                             line_height,
                             Some(&self.config.masoretic_typography),
+                            Some(&self.config.justification),
                         )
                     };
                     (idx, key.clone(), lines)
@@ -4508,6 +5205,7 @@ impl TypesettingEngine {
                         font_size,
                         line_height,
                         Some(&self.config.masoretic_typography),
+                        Some(&self.config.justification),
                     );
                     let mut cache = self
                         .paragraph_cache
@@ -5768,7 +6466,7 @@ mod tests {
         assert!(!pages[0].frames[0].lines.is_empty());
     }
 
-    /// The running header is off unless the document turns it on; when on, it names the
+    /// The running header can be turned off; when on, it names the
     /// chapter heading in force (set by style, as the UI does) and sits in the top margin.
     /// Lines beside the opening word's window start right under the first line's second
     /// word, after that line was justified.
@@ -5853,6 +6551,7 @@ mod tests {
                 ));
             }
         }
+        doc.metadata.document_settings = Some(serde_json::json!({ "runningHeaderEnabled": false }));
         let pages = engine().typeset_document(&doc);
         assert!(pages.len() > 2);
         assert!(pages.iter().all(|p| p.running_header.is_none()));

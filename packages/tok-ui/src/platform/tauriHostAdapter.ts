@@ -50,9 +50,12 @@ const ALL_TAURI_HOST_METHODS: ReadonlySet<keyof TokHostMethods> = new Set<keyof 
   'downloadUpdate',
   'onUpdateDownloadProgress',
   'applyUpdate',
+  'startUpdaterWindow',
   'inspectOfflineUpdate',
   'scanUsbUpdates',
   'getPlugins',
+  'listPrepressPlugins',
+  'runPrepressPlugins',
   'togglePlugin',
   'openPluginsFolder',
   'reloadPlugins',
@@ -67,6 +70,7 @@ const ALL_TAURI_HOST_METHODS: ReadonlySet<keyof TokHostMethods> = new Set<keyof 
   'clearDraftRecovery',
   'typesetDocument',
   'runPreflight',
+  'applyPreflightWaivers',
   'inspectFont',
   'installFont',
   'listUserFonts',
@@ -76,6 +80,8 @@ const ALL_TAURI_HOST_METHODS: ReadonlySet<keyof TokHostMethods> = new Set<keyof 
   'insertHeading',
   'deleteHeading',
   'recalculateHeadingNumbers',
+  'insertDedicationSection',
+  'insertDividerSection',
   'openExternal',
   'getAppInfo',
   'showSaveDialog',
@@ -87,6 +93,7 @@ const ALL_TAURI_HOST_METHODS: ReadonlySet<keyof TokHostMethods> = new Set<keyof 
   'listLocalOrnaments',
   'importLocalOrnament',
   'getStartupFile',
+  'getStartupAction',
   'readImportFile',
   'importDocxFile',
   'decompressRaw',
@@ -270,6 +277,17 @@ export class TauriHostAdapter implements TokHostBridge {
   public applyUpdate(filePath: string, silent?: boolean): Promise<{ success: boolean; error?: string }> {
     return this.invokeCmd('tok_apply_update', { filePath, silent });
   }
+  public startUpdaterWindow(task: {
+    downloadUrl: string;
+    expectedSha256?: string;
+    fileName?: string;
+    fileSize?: number;
+    latestVersion?: string;
+    theme?: string;
+    direction?: string;
+  }): Promise<void> {
+    return this.invokeCmd('tok_start_updater_window', { task });
+  }
   public inspectOfflineUpdate(filePath: string): Promise<any> {
     return this.invokeCmd('tok_inspect_offline_update', { filePath });
   }
@@ -280,6 +298,12 @@ export class TauriHostAdapter implements TokHostBridge {
   // Plugins
   public getPlugins(): Promise<unknown[]> {
     return this.invokeCmd('tok_get_plugins');
+  }
+  public listPrepressPlugins(): Promise<unknown[]> {
+    return this.invokeCmd('tok_list_prepress_plugins');
+  }
+  public runPrepressPlugins(docJson: unknown): Promise<{ document: unknown; transactionsCount: number }> {
+    return this.invokeCmd('tok_run_prepress_plugins', { docJson });
   }
   public togglePlugin(pluginId: string, enabled: boolean): Promise<boolean> {
     return this.invokeCmd('tok_toggle_plugin', { pluginId, enabled });
@@ -338,6 +362,10 @@ export class TauriHostAdapter implements TokHostBridge {
           inputPath?: string;
           assetsFrom?: string;
           withPreflight?: boolean;
+          incremental?: boolean;
+          modifiedNodeId?: string;
+          viewportPage?: number;
+          viewportRadius?: number;
           /** Export format id ('pdfx1a' | 'pdfx4' | 'pdf') the print check is evaluated against. */
           preflightStandard?: string;
           preflightBleed?: boolean;
@@ -354,6 +382,12 @@ export class TauriHostAdapter implements TokHostBridge {
     bleed?: boolean;
   }): Promise<{ success: boolean; report?: unknown; error?: string }> {
     return this.invokeCmd('tok_run_preflight', { payload });
+  }
+  public applyPreflightWaivers(
+    reportJson: unknown,
+    waivers: Array<{ code: string; reason: string }>
+  ): Promise<unknown> {
+    return this.invokeCmd('tok_apply_preflight_waivers', { reportJson, waivers });
   }
 
   // Font Inspection, Installation & System Discovery
@@ -397,6 +431,20 @@ export class TauriHostAdapter implements TokHostBridge {
   }
   public recalculateHeadingNumbers(payload?: { outline?: unknown; config?: unknown }): Promise<unknown> {
     return this.invokeCmd('tok_recalculate_heading_numbers', { payload });
+  }
+  public insertDedicationSection(
+    docJson: unknown,
+    spec: Record<string, unknown>,
+    insertIndex?: number
+  ): Promise<unknown> {
+    return this.invokeCmd('tok_insert_dedication_section', { docJson, spec, insertIndex });
+  }
+  public insertDividerSection(
+    docJson: unknown,
+    spec: Record<string, unknown>,
+    insertIndex?: number
+  ): Promise<unknown> {
+    return this.invokeCmd('tok_insert_divider_section', { docJson, spec, insertIndex });
   }
 
   // System & Utilities
@@ -444,6 +492,12 @@ export class TauriHostAdapter implements TokHostBridge {
       return Promise.resolve(this.getBootstrap().startupFile ?? null);
     }
     return this.invokeCmd('tok_get_startup_file');
+  }
+  public getStartupAction(): Promise<string | null> {
+    if (!this.has('getStartupAction')) {
+      return Promise.resolve(this.getBootstrap().startupAction ?? null);
+    }
+    return this.invokeCmd('tok_get_startup_action');
   }
   public readImportFile(filePath: string): Promise<{
     fileName: string;
@@ -536,6 +590,7 @@ export class TauriHostAdapter implements TokHostBridge {
       onlyUnvocalized?: boolean;
       mode?: 'lashonHaKodesh' | 'modernHebrew';
       preserveAcronyms?: boolean;
+      qamatsQatan?: boolean;
     }
   ) {
     return this.invokeCmd<{

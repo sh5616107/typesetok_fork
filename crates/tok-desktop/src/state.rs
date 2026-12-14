@@ -255,10 +255,12 @@ impl PathPolicy {
 
     pub fn authorize_path(&mut self, path: &Path) {
         let norm = normalize_path(path);
-        if let Some(parent) = norm.parent() {
-            self.authorized_dirs.insert(parent.to_path_buf());
-        }
         self.authorized_paths.insert(norm);
+    }
+
+    pub fn authorize_dir(&mut self, path: &Path) {
+        let norm = normalize_path(path);
+        self.authorized_dirs.insert(norm);
     }
 
     pub fn authorize_update_path(&mut self, path: &Path) {
@@ -271,10 +273,8 @@ impl PathPolicy {
         if norm.starts_with(&self.projects_dir) || self.authorized_paths.contains(&norm) {
             return Ok(norm);
         }
-        if let Some(parent) = norm.parent() {
-            if self.authorized_dirs.contains(parent) {
-                return Ok(norm);
-            }
+        if self.authorized_dirs.iter().any(|dir| norm.starts_with(dir)) {
+            return Ok(norm);
         }
         Err(format!("Access denied for path: {}", path.display()))
     }
@@ -294,6 +294,7 @@ pub struct BootstrapPayload {
     pub platform: &'static str,
     pub install_language: Option<String>,
     pub startup_file: Option<String>,
+    pub startup_action: Option<String>,
     pub settings: BTreeMap<String, String>,
     pub capabilities: Vec<&'static str>,
 }
@@ -313,9 +314,12 @@ pub const SUPPORTED_CAPABILITIES: &[&str] = &[
     "downloadUpdate",
     "onUpdateDownloadProgress",
     "applyUpdate",
+    "startUpdaterWindow",
     "inspectOfflineUpdate",
     "scanUsbUpdates",
     "getPlugins",
+    "listPrepressPlugins",
+    "runPrepressPlugins",
     "togglePlugin",
     "openPluginsFolder",
     "reloadPlugins",
@@ -330,6 +334,7 @@ pub const SUPPORTED_CAPABILITIES: &[&str] = &[
     "clearDraftRecovery",
     "typesetDocument",
     "runPreflight",
+    "applyPreflightWaivers",
     "inspectFont",
     "installFont",
     "listUserFonts",
@@ -339,13 +344,22 @@ pub const SUPPORTED_CAPABILITIES: &[&str] = &[
     "insertHeading",
     "deleteHeading",
     "recalculateHeadingNumbers",
+    "insertDedicationSection",
+    "insertDividerSection",
     "openExternal",
     "getAppInfo",
     "showSaveDialog",
     "showOpenDialog",
     "showImportDialog",
+    "showImportManyDialog",
+    "showImportFolderDialog",
+    "scanImportFolder",
+    "listLocalOrnaments",
+    "importLocalOrnament",
     "getStartupFile",
+    "getStartupAction",
     "readImportFile",
+    "importDocxFile",
     "decompressRaw",
     "closeWindow",
     "minimizeWindow",
@@ -360,6 +374,10 @@ pub const SUPPORTED_CAPABILITIES: &[&str] = &[
     "vocalizeText",
     "stripNikud",
     "vocalizeWordCandidates",
+    "translateText",
+    "translateParagraphs",
+    "translateDocxFile",
+    "translatePdfFile",
     "otzariaGetStatus",
     "otzariaOpenLink",
     "otzariaResolveRef",
@@ -374,6 +392,8 @@ pub struct AppState {
     pub logger: Arc<TokLogger>,
     pub is_dirty: AtomicBool,
     pub startup_file: Option<String>,
+    pub startup_action: Option<String>,
+    pub install_language: Option<String>,
     pub user_data_dir: PathBuf,
     pub fonts_dir: PathBuf,
     pub draft_recovery_path: PathBuf,
@@ -431,10 +451,15 @@ mod tests {
         assert!(policy.assert_authorized(&inside_file).is_ok());
 
         let outside_file = outside.join("secret.tok");
+        let sibling_file = outside.join("other.tok");
         assert!(policy.assert_authorized(&outside_file).is_err());
 
         policy.authorize_path(&outside_file);
         assert!(policy.assert_authorized(&outside_file).is_ok());
+        assert!(policy.assert_authorized(&sibling_file).is_err());
+
+        policy.authorize_dir(&outside);
+        assert!(policy.assert_authorized(&sibling_file).is_ok());
 
         let _ = fs::remove_dir_all(&dir);
     }

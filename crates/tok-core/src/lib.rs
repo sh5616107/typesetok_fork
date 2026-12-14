@@ -1,6 +1,7 @@
 pub mod anchor;
 pub mod dependency;
 pub mod error;
+pub mod frame_graph;
 pub mod header;
 pub mod hebrew;
 pub mod id;
@@ -13,6 +14,7 @@ pub mod numbering;
 pub mod outline;
 pub mod overrides;
 pub mod reference;
+pub mod revisions;
 pub mod spans;
 pub mod styles;
 pub mod tanakh;
@@ -24,9 +26,10 @@ pub mod ui_state;
 pub use anchor::{AnchorBias, SemanticRange, TextAnchor};
 pub use dependency::DocumentDependencyTracker;
 pub use error::ModelError;
+pub use frame_graph::{FrameRectPt, LinkedFrameNode, StoryFrameGraph};
 pub use header::{
     FootnoteApparatusConfig, HeaderExtractionRule, HeaderFolioPosition, HeaderSpreadSide,
-    RunningHeaderConfig,
+    NotePlacement, RunningHeaderConfig,
 };
 pub use id::{FractionalIndex, NodeId, Ulid};
 pub use model::{
@@ -46,6 +49,10 @@ pub use outline::{
 };
 pub use overrides::{LayoutLockOverrides, PageBreakMode};
 pub use reference::{CrossReferenceNode, CrossReferenceRegistry, ReferenceKind, ReferenceTarget};
+pub use revisions::{
+    accept_revision, reject_revision, EditorComment, RevisionKind, RevisionMark,
+    TrackChangesViewMode,
+};
 pub use spans::{
     insert_range, is_canonical, normalize_spans, remove_range, spans_in_range, TextSpan,
 };

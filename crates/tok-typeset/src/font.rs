@@ -13,7 +13,7 @@
 use crate::shaper::{ShapedRun, TextShaper};
 use rustybuzz::Face;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use thiserror::Error;
@@ -51,6 +51,14 @@ pub struct FontMetrics {
     pub y_max: i16,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum FontOutlineKind {
+    #[default]
+    TrueType,
+    Cff,
+    Cff2,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EmbeddingPermission {
     Installable,
@@ -63,11 +71,9 @@ pub enum EmbeddingPermission {
 #[derive(Debug, Clone, PartialEq, Eq, Error, Serialize, Deserialize)]
 pub enum FontLoadError {
     #[error(
-        "Web font formats (WOFF/WOFF2) are not supported for PDF/X prepress; supply a TTF font."
+        "Web font formats (WOFF/WOFF2) are not supported for PDF/X prepress; supply an SFNT (.ttf/.otf/.ttc) font."
     )]
     RejectWoff,
-    #[error("OpenType CFF (.otf) PostScript outlines are not yet supported; supply a TrueType-flavored (.ttf) font with a 'glyf' table.")]
-    RejectCff,
     #[error("Invalid font binary: {0}")]
     InvalidFontBinary(String),
     #[error("Font OS/2 fsType=0x0002 restricts embedding (Restricted License); commercial PDF embedding prohibited.")]
@@ -80,6 +86,7 @@ pub enum FontLoadError {
 pub struct FontInspectionReport {
     pub family_name: String,
     pub postscript_name: Option<String>,
+    pub outline_kind: FontOutlineKind,
     pub weight: u16,
     pub is_bold: bool,
     pub is_italic: bool,
@@ -142,7 +149,10 @@ fn extract_name_string(face: &ttf_parser::Face<'_>, target_id: u16) -> Option<St
 pub struct FontData {
     pub family_name: String,
     pub raw_bytes: Arc<Vec<u8>>,
+    pub face_index: u32,
+    pub outline_kind: FontOutlineKind,
     pub metrics: FontMetrics,
+    glyph_coverage: Arc<std::sync::RwLock<HashMap<char, bool>>>,
 }
 
 impl std::fmt::Debug for FontData {
@@ -157,7 +167,15 @@ impl std::fmt::Debug for FontData {
 
 impl FontData {
     pub fn from_bytes(family_name: impl Into<String>, bytes: Vec<u8>) -> Result<Self, String> {
-        let face = ttf_parser::Face::parse(&bytes, 0)
+        Self::from_bytes_at(family_name, bytes, 0)
+    }
+
+    pub fn from_bytes_at(
+        family_name: impl Into<String>,
+        bytes: Vec<u8>,
+        face_index: u32,
+    ) -> Result<Self, String> {
+        let face = ttf_parser::Face::parse(&bytes, face_index)
             .map_err(|e| format!("Failed to parse font: {}", e))?;
         if face.units_per_em() == 0 {
             return Err("Failed to parse font: unitsPerEm is zero".to_string());
@@ -177,29 +195,71 @@ impl FontData {
             y_max: bbox.y_max,
         };
 
+        let outline_kind = if face.tables().glyf.is_some() {
+            FontOutlineKind::TrueType
+        } else if face
+            .raw_face()
+            .table(ttf_parser::Tag::from_bytes(b"CFF "))
+            .is_some()
+        {
+            FontOutlineKind::Cff
+        } else if face
+            .raw_face()
+            .table(ttf_parser::Tag::from_bytes(b"CFF2"))
+            .is_some()
+        {
+            FontOutlineKind::Cff2
+        } else {
+            return Err(
+                "Failed to parse font: missing 'glyf', 'CFF ', or 'CFF2' outline table".to_string(),
+            );
+        };
+
         Ok(Self {
             family_name: family_name.into(),
             raw_bytes: Arc::new(bytes),
+            face_index,
+            outline_kind,
             metrics,
+            glyph_coverage: Arc::new(std::sync::RwLock::new(HashMap::new())),
         })
     }
 
     pub fn has_glyph(&self, ch: char) -> bool {
-        ttf_parser::Face::parse(&self.raw_bytes, 0)
+        if let Ok(guard) = self.glyph_coverage.read() {
+            if let Some(&cached) = guard.get(&ch) {
+                return cached;
+            }
+        }
+        let present = ttf_parser::Face::parse(&self.raw_bytes, self.face_index)
             .map(|face| face.glyph_index(ch).is_some())
-            .unwrap_or(false)
+            .unwrap_or(false);
+        if let Ok(mut guard) = self.glyph_coverage.write() {
+            if guard.len() > 8192 {
+                guard.clear();
+            }
+            guard.insert(ch, present);
+        }
+        present
     }
 
-    /// Parses a shaping face over this font's bytes.
+    /// Parses a shaping face over this font's bytes at `face_index`.
     pub fn shaping_face(&self) -> Option<Face<'_>> {
-        Face::from_slice(&self.raw_bytes, 0)
+        Face::from_slice(&self.raw_bytes, self.face_index)
     }
 
-    /// Inspects raw font bytes (enforcing TTF/glyf format & OS/2 fsType rules) without failing on
-    /// Restricted/BitmapOnly so diagnostics callers can still inspect `report.embedding_permission`,
-    /// OR validates strictly in [`Self::validate_and_inspect`].
+    /// Inspects raw font bytes at face index 0.
     pub fn inspect_font_bytes(
         bytes: &[u8],
+        fallback_family: &str,
+    ) -> Result<(Self, FontInspectionReport), FontLoadError> {
+        Self::inspect_font_bytes_at(bytes, 0, fallback_family)
+    }
+
+    /// Inspects raw font bytes (supporting TTF/CFF/CFF2 and `.ttc` collections via `face_index`).
+    pub fn inspect_font_bytes_at(
+        bytes: &[u8],
+        face_index: u32,
         fallback_family: &str,
     ) -> Result<(Self, FontInspectionReport), FontLoadError> {
         if bytes.len() < 12 {
@@ -210,16 +270,32 @@ impl FontData {
         if &bytes[0..4] == b"wOFF" || &bytes[0..4] == b"wOF2" {
             return Err(FontLoadError::RejectWoff);
         }
-        let face = ttf_parser::Face::parse(bytes, 0)
+        let face = ttf_parser::Face::parse(bytes, face_index)
             .map_err(|e| FontLoadError::InvalidFontBinary(e.to_string()))?;
         if face.units_per_em() == 0 {
             return Err(FontLoadError::InvalidFontBinary(
                 "unitsPerEm is zero".to_string(),
             ));
         }
-        if face.tables().glyf.is_none() {
-            return Err(FontLoadError::RejectCff);
-        }
+        let outline_kind = if face.tables().glyf.is_some() {
+            FontOutlineKind::TrueType
+        } else if face
+            .raw_face()
+            .table(ttf_parser::Tag::from_bytes(b"CFF "))
+            .is_some()
+        {
+            FontOutlineKind::Cff
+        } else if face
+            .raw_face()
+            .table(ttf_parser::Tag::from_bytes(b"CFF2"))
+            .is_some()
+        {
+            FontOutlineKind::Cff2
+        } else {
+            return Err(FontLoadError::InvalidFontBinary(
+                "missing 'glyf', 'CFF ', or 'CFF2' outline table".to_string(),
+            ));
+        };
 
         let fs_type = face
             .raw_face()
@@ -262,7 +338,30 @@ impl FontData {
 
         let weight = face.weight().to_number();
         let is_bold = weight >= 600 || face.is_bold();
-        let is_italic = face.is_italic();
+        let os2_fs_selection = face
+            .raw_face()
+            .table(ttf_parser::Tag::from_bytes(b"OS/2"))
+            .and_then(|tbl| {
+                if tbl.len() >= 64 {
+                    Some(u16::from_be_bytes([tbl[62], tbl[63]]))
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0);
+        let head_mac_style = face
+            .raw_face()
+            .table(ttf_parser::Tag::from_bytes(b"head"))
+            .and_then(|tbl| {
+                if tbl.len() >= 46 {
+                    Some(u16::from_be_bytes([tbl[44], tbl[45]]))
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0);
+        let is_italic =
+            face.is_italic() || (os2_fs_selection & 0x0201) != 0 || (head_mac_style & 0x0002) != 0;
 
         let mut heb_hits = 0usize;
         for cp in 0x05D0u32..=0x05EAu32 {
@@ -289,6 +388,7 @@ impl FontData {
         let report = FontInspectionReport {
             family_name: final_family.clone(),
             postscript_name,
+            outline_kind,
             weight,
             is_bold,
             is_italic,
@@ -319,22 +419,49 @@ impl FontData {
         let font_data = Self {
             family_name: final_family,
             raw_bytes: Arc::new(bytes.to_vec()),
+            face_index,
+            outline_kind,
             metrics,
+            glyph_coverage: Arc::new(std::sync::RwLock::new(HashMap::new())),
         };
         Ok((font_data, report))
     }
 
-    /// Strictly validates external font bytes for TrueType outlines and embeddable license flags.
+    /// Strictly validates external font bytes at face index 0.
     pub fn validate_and_inspect(
         bytes: &[u8],
         fallback_family: &str,
     ) -> Result<(Self, FontInspectionReport), FontLoadError> {
-        let (font_data, report) = Self::inspect_font_bytes(bytes, fallback_family)?;
+        Self::validate_and_inspect_at(bytes, 0, fallback_family)
+    }
+
+    /// Strictly validates external font bytes at `face_index` for outlines and embeddable license flags.
+    pub fn validate_and_inspect_at(
+        bytes: &[u8],
+        face_index: u32,
+        fallback_family: &str,
+    ) -> Result<(Self, FontInspectionReport), FontLoadError> {
+        let (font_data, report) = Self::inspect_font_bytes_at(bytes, face_index, fallback_family)?;
         match report.embedding_permission {
             EmbeddingPermission::Restricted => Err(FontLoadError::RestrictedLicense),
             EmbeddingPermission::BitmapOnly => Err(FontLoadError::BitmapOnlyEmbedding),
             _ => Ok((font_data, report)),
         }
+    }
+
+    /// Validates and extracts all embeddable faces from a single font or `.ttc` collection.
+    pub fn validate_collection(
+        bytes: &[u8],
+        fallback_family: &str,
+    ) -> Vec<(Self, FontInspectionReport)> {
+        let face_count = ttf_parser::fonts_in_collection(bytes).unwrap_or(1).max(1);
+        let mut out = Vec::new();
+        for idx in 0..face_count {
+            if let Ok(pair) = Self::validate_and_inspect_at(bytes, idx, fallback_family) {
+                out.push(pair);
+            }
+        }
+        out
     }
 }
 
@@ -366,6 +493,10 @@ impl<'a> ShapingSession<'a> {
     /// See [`FontManager::face_for`].
     pub fn face_for(&self, family: &str, weight: u16) -> String {
         self.manager.face_for(family, weight)
+    }
+
+    pub fn face_for_style(&self, family: &str, weight: u16, is_italic: bool) -> (String, bool) {
+        self.manager.face_for_style(family, weight, is_italic)
     }
 
     fn missing_glyphs(face: &Face<'_>, text: &str) -> usize {
@@ -484,8 +615,8 @@ impl<'a> ShapingSession<'a> {
 pub struct FontManager {
     // BTreeMap: lookups that fall back to "any font" must be deterministic.
     fonts: BTreeMap<String, Arc<FontData>>,
-    /// family -> weight -> registered face (see [`FontManager::face_for`]).
-    weights: BTreeMap<String, BTreeMap<u16, String>>,
+    /// family -> (is_italic, weight) -> registered face (see [`FontManager::face_for_style`]).
+    weights: BTreeMap<String, BTreeMap<(bool, u16), String>>,
     default_hebrew_family: String,
     fallback_families: Vec<String>,
     /// Families/faces loaded from external TTF files or `.tok` packages.
@@ -559,15 +690,17 @@ impl FontManager {
     ) -> Result<FontInspectionReport, FontLoadError> {
         let (font_data, report) = FontData::validate_and_inspect(&bytes, fallback_family)?;
         let base_family = report.family_name.clone();
-        let face_key = if report.is_bold && !base_family.ends_with(" Bold") {
-            format!("{} Bold", base_family)
-        } else {
-            base_family.clone()
-        };
+        let mut face_key = base_family.clone();
+        if report.is_bold && !face_key.ends_with(BOLD_SUFFIX) {
+            face_key.push_str(BOLD_SUFFIX);
+        }
+        if report.is_italic && !face_key.ends_with(" Italic") {
+            face_key.push_str(" Italic");
+        }
         let mut stored = font_data;
         stored.family_name = face_key.clone();
         self.fonts.insert(face_key.clone(), Arc::new(stored));
-        self.register_weight(&base_family, report.weight, &face_key);
+        self.register_face(&base_family, report.weight, report.is_italic, &face_key);
         if !self.fonts.contains_key(&base_family) {
             if let Some(arc) = self.fonts.get(&face_key).cloned() {
                 self.fonts.insert(base_family.clone(), arc);
@@ -654,7 +787,9 @@ impl FontManager {
                 }
             }
 
-            let mut out = Vec::new();
+            use rayon::prelude::*;
+
+            let mut all_paths: Vec<PathBuf> = Vec::new();
             for dir in dirs {
                 let Ok(entries) = std::fs::read_dir(&dir) else {
                     continue;
@@ -666,36 +801,42 @@ impl FontManager {
                     .filter(|p| p.is_file() && is_font_file_name(p))
                     .collect();
                 paths.sort();
+                all_paths.extend(paths);
+            }
 
-                for path in paths {
-                    let Ok(bytes) = std::fs::read(&path) else {
-                        continue;
+            all_paths
+                .par_iter()
+                .flat_map(|path| {
+                    let Ok(bytes) = std::fs::read(path) else {
+                        return Vec::new();
                     };
                     let fallback = path
                         .file_stem()
                         .and_then(|s| s.to_str())
                         .unwrap_or("SystemFont");
-                    if let Ok((mut font_data, report)) =
-                        FontData::validate_and_inspect(&bytes, fallback)
-                    {
-                        let base_family = report.family_name.clone();
-                        let face_key = if report.is_bold && !base_family.ends_with(BOLD_SUFFIX) {
-                            format!("{base_family}{BOLD_SUFFIX}")
-                        } else {
-                            base_family.clone()
-                        };
-                        font_data.family_name = face_key.clone();
-                        out.push((
-                            base_family,
-                            face_key,
-                            report.weight,
-                            Arc::new(font_data),
-                            report,
-                        ));
-                    }
-                }
-            }
-            out
+                    FontData::validate_collection(&bytes, fallback)
+                        .into_iter()
+                        .map(|(mut font_data, report)| {
+                            let base_family = report.family_name.clone();
+                            let mut face_key = base_family.clone();
+                            if report.is_bold && !face_key.ends_with(BOLD_SUFFIX) {
+                                face_key.push_str(BOLD_SUFFIX);
+                            }
+                            if report.is_italic && !face_key.ends_with(" Italic") {
+                                face_key.push_str(" Italic");
+                            }
+                            font_data.family_name = face_key.clone();
+                            (
+                                base_family,
+                                face_key,
+                                report.weight,
+                                Arc::new(font_data),
+                                report,
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
         });
 
         for (base_family, face_key, weight, font_arc, report) in cached {
@@ -705,7 +846,7 @@ impl FontManager {
                     .entry(face_key.clone())
                     .or_insert_with(|| report.clone());
             }
-            self.register_weight(base_family, *weight, face_key);
+            self.register_face(base_family, *weight, report.is_italic, face_key);
             if !self.fonts.contains_key(base_family) {
                 self.fonts.insert(base_family.clone(), Arc::clone(font_arc));
                 self.inspection_reports
@@ -900,31 +1041,55 @@ impl FontManager {
     /// Registers `face` (a registered family name) as `family` at `weight`.
     /// A family's own regular face is weight 400 unless registered otherwise.
     pub fn register_weight(&mut self, family: &str, weight: u16, face: &str) {
+        self.register_face(family, weight, false, face);
+    }
+
+    pub fn register_face(&mut self, family: &str, weight: u16, is_italic: bool, face: &str) {
         self.weights
             .entry(family.to_string())
             .or_default()
-            .insert(weight, face.to_string());
+            .insert((is_italic, weight), face.to_string());
     }
 
-    /// The registered face to shape `family` at `weight` with: aliases and the
-    /// default are resolved first, then the closest weight is chosen as CSS
-    /// does (up to 500: lighter first, then heavier; above: heavier first).
+    /// The registered face to shape `family` at `weight` (upright).
     pub fn face_for(&self, family: &str, weight: u16) -> String {
+        self.face_for_style(family, weight, false).0
+    }
+
+    /// The registered face to shape `family` at `(weight, is_italic)`.
+    /// Returns `(face_name, matched_true_italic)`. When `is_italic` is requested
+    /// but no italic face is registered for `family`, falls back to the upright face
+    /// and returns `matched_true_italic = false` so the PDF renderer can synthesize slant.
+    pub fn face_for_style(&self, family: &str, weight: u16, is_italic: bool) -> (String, bool) {
         let Some(font) = self.font_ref(family) else {
-            return family.to_string();
+            return (family.to_string(), false);
         };
         let base = font.family_name.as_str();
         let Some(faces) = self.weights.get(base) else {
-            return base.to_string();
+            return (base.to_string(), false);
         };
-        let lighter = || faces.range(..=weight).next_back();
-        let heavier = || faces.range(weight..).next();
-        let chosen = if weight <= 500 {
-            lighter().or_else(heavier)
-        } else {
-            heavier().or_else(lighter)
+        let pick_for_italic = |italic_flag: bool| -> Option<String> {
+            let lighter = faces
+                .range((italic_flag, 0)..=(italic_flag, weight))
+                .next_back();
+            let heavier = faces
+                .range((italic_flag, weight)..=(italic_flag, u16::MAX))
+                .next();
+            let chosen = if weight <= 500 {
+                lighter.or(heavier)
+            } else {
+                heavier.or(lighter)
+            };
+            chosen.map(|(_, face)| face.clone())
         };
-        chosen.map_or_else(|| base.to_string(), |(_, face)| face.clone())
+
+        if is_italic {
+            if let Some(face) = pick_for_italic(true) {
+                return (face, true);
+            }
+        }
+        let upright = pick_for_italic(false).unwrap_or_else(|| base.to_string());
+        (upright, false)
     }
 
     /// Exact lookup of a registered family or alias (with case-insensitive fallback), without default fallback.
@@ -990,11 +1155,15 @@ impl FontManager {
     }
 }
 
-/// `.ttf` or `.otf`, case-insensitive. Collections (`.ttc`) are not loaded.
+/// `.ttf`, `.otf`, or `.ttc`, case-insensitive.
 pub(crate) fn is_font_file_name(path: &Path) -> bool {
     path.extension()
         .and_then(|s| s.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("ttf") || ext.eq_ignore_ascii_case("otf"))
+        .is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("ttf")
+                || ext.eq_ignore_ascii_case("otf")
+                || ext.eq_ignore_ascii_case("ttc")
+        })
 }
 
 #[cfg(test)]
@@ -1006,7 +1175,7 @@ mod tests {
         assert!(is_font_file_name(Path::new(r"C:\Fonts\frank.ttf")));
         assert!(is_font_file_name(Path::new("פרנק.otf")));
         assert!(is_font_file_name(Path::new("פרנק בולד.OTF")));
-        assert!(!is_font_file_name(Path::new("cambria.ttc")));
+        assert!(is_font_file_name(Path::new("cambria.ttc")));
         assert!(!is_font_file_name(Path::new("readme.txt")));
         assert!(!is_font_file_name(Path::new("otf")));
     }
@@ -1225,14 +1394,13 @@ mod tests {
         assert!(report.niqqud_coverage_pct > 90.0);
         assert!(report.taamim_coverage_pct > 80.0);
 
-        // 3. CFF-only font (no glyf table) rejected
+        // 3. CFF-only font (no glyf table, has CFF table) is accepted as FontOutlineKind::Cff
         let cff_like = patch_sfnt_table(EMBEDDED_NOTO_SERIF_HEBREW, b"glyf", |buf, rec, _| {
             buf[rec..rec + 4].copy_from_slice(b"CFF ");
         });
-        assert_eq!(
-            FontData::validate_and_inspect(&cff_like, "CFF").unwrap_err(),
-            FontLoadError::RejectCff
-        );
+        let (cff_font, cff_report) = FontData::validate_and_inspect(&cff_like, "CFF").unwrap();
+        assert_eq!(cff_font.outline_kind, FontOutlineKind::Cff);
+        assert_eq!(cff_report.outline_kind, FontOutlineKind::Cff);
 
         // 4. OS/2 fsType enforcement: 0x0002 Restricted -> Err, 0x0200 BitmapOnly -> Err, 0x0004/0x0008 -> Ok
         let restricted = patch_sfnt_table(EMBEDDED_NOTO_SERIF_HEBREW, b"OS/2", |buf, _, off| {

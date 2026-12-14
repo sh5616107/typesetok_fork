@@ -46,6 +46,35 @@ export interface VisualLineRun {
   color_css: string;
 }
 
+export interface PlacedTableCellBox {
+  rect: PhysicalRect;
+  lines: LineBox[];
+  is_header?: boolean;
+}
+
+export interface PlacedTableRowBox {
+  rect: PhysicalRect;
+  cells: PlacedTableCellBox[];
+  col_xs?: number[];
+  is_header?: boolean;
+  draw_top_rule?: boolean;
+}
+
+export interface RunningHeaderBox {
+  text: string;
+  folio_text: string;
+  is_recto: boolean;
+  folio_position?: string;
+  suppressed: boolean;
+  height_pt: number;
+  /** Engine placement (pt, top-down): baseline over the text block, in the top margin. */
+  baseline_y?: number;
+  left_x?: number;
+  right_x?: number;
+  font_size_pt?: number;
+  font_family?: string;
+}
+
 export interface LineBox {
   line_index: number;
   paragraph_id?: string | null;
@@ -61,6 +90,8 @@ export interface LineBox {
   alignment?: 'Justified' | 'JustifiedAll' | 'InvertedGoblet' | 'Right' | 'Left' | 'Center';
   visual_runs?: VisualLineRun[];
   adjustment_ratio?: number | null;
+  table_row?: PlacedTableRowBox | null;
+  inline_image?: PlacedImageBox | null;
 }
 
 export interface TextFrameBox {
@@ -68,6 +99,9 @@ export interface TextFrameBox {
   flow_id: string;
   rect: PhysicalRect;
   lines: LineBox[];
+  has_overset?: boolean;
+  overset_lines?: number;
+  overset_chars?: number;
 }
 
 export interface BreakToken {
@@ -171,33 +205,6 @@ export interface PageLayoutBox {
   running_header?: RunningHeaderBox | null;
 }
 
-/** Resolved running header of a page (engine `RunningHeaderBox`). Coordinates in pt, top-down. */
-export interface RunningHeaderBox {
-  text: string;
-  folio_text: string;
-  is_recto: boolean;
-  suppressed: boolean;
-  height_pt: number;
-  baseline_y?: number;
-  left_x?: number;
-  right_x?: number;
-  font_size_pt?: number;
-  font_family?: string;
-}
-
-function renderRunningHeaderHtml(rh: RunningHeaderBox | null | undefined, pageWidth: number): string {
-  if (!rh || rh.suppressed || !rh.text || !rh.text.trim()) return '';
-  const size = rh.font_size_pt && rh.font_size_pt > 0 ? rh.font_size_pt : 10;
-  const left = rh.left_x ?? 0;
-  const right = rh.right_x && rh.right_x > left ? rh.right_x : pageWidth;
-  const baseline = rh.baseline_y && rh.baseline_y > 0 ? rh.baseline_y : size * 2;
-  const boxH = size * 1.3;
-  const top = baseline - size * 1.0;
-  const font = formatEngineFont(rh.font_family || undefined, true);
-  const text = escapeHtml(rh.text.replace(/\u2028/g, ' ').trim());
-  return `<div class="tok-running-header" data-recto="${rh.is_recto ? '1' : '0'}" style="position: absolute; left: ${left.toFixed(2)}pt; top: ${top.toFixed(2)}pt; width: ${(right - left).toFixed(2)}pt; height: ${boxH.toFixed(2)}pt; line-height: ${boxH.toFixed(2)}pt; font-family: ${font.fontFamily}; font-size: ${size.toFixed(2)}pt; text-align: center; direction: rtl; white-space: nowrap; overflow: hidden; color: #000; pointer-events: none;">${text}</div>`;
-}
-
 /**
  * Reads a typeset IPC response: `layoutJson` is the engine output as text (either a page
  * array or `{ pages, preflight }`); older shells sent already-parsed `pages`/`preflight`.
@@ -288,6 +295,11 @@ export function renderLineText(text: string, isDropCap = false): string {
  * Uses exact text positions, line heights, baselines, paragraph IDs,
  * and page dimensions calculated by the Rust typesetting engine.
  */
+function renderPlacedImageInner(assetPath: string, dpi: number): string {
+  const safePath = escapeHtml(assetPath);
+  return `<img src="${safePath}" alt="${safePath}" style="width: 100%; height: 100%; object-fit: contain; display: block;" onerror="this.style.display='none';if(this.nextElementSibling)this.nextElementSibling.style.display='flex';" /><span style="display: none; font-size: 7pt; color: #475569; direction: ltr; text-align: center; padding: 2pt; width: 100%; height: 100%; align-items: center; justify-content: center; border: 0.5pt dashed rgba(100,116,139,0.55); background: rgba(148,163,184,0.08); box-sizing: border-box;">${safePath} (${dpi} DPI)</span>`;
+}
+
 export function layoutToPageDescriptors(pages: PageLayoutBox[], lineRuns?: LineRunLookup): PageDescriptor[] {
   if (!Array.isArray(pages) || pages.length === 0) {
     return [];
@@ -379,6 +391,42 @@ export function layoutToPageDescriptors(pages: PageLayoutBox[], lineRuns?: LineR
       const frameMaxLineW = Math.max(0, ...(frame.lines || []).map((l) => l.width || 0));
       const dropCapLines = (frame.lines || []).filter((l) => l.is_drop_cap);
       const linesHtml = (frame.lines || []).map((line) => {
+        if (line.table_row) {
+          const row = line.table_row;
+          const rowTop = Math.max(0, line.baseline_y - line.height);
+          const rowH = Math.max(1, row.rect?.height || line.height);
+          const rowW = Math.max(1, row.rect?.width || widthPt);
+          const paraAttr = line.paragraph_id ? ` data-para-id="${escapeHtml(String(line.paragraph_id))}"` : '';
+          const cellsHtml = (row.cells || [])
+            .map((cell) => {
+              const cellLinesHtml = (cell.lines || [])
+                .map((cl) => {
+                  const clTop = Math.max(0, cl.baseline_y - cl.height);
+                  const clFont = formatEngineFont(cl.fonts?.[0], isPrimary);
+                  const clSize = (cl.glyphs && cl.glyphs.length > 0 && cl.glyphs[0].height > 0)
+                    ? cl.glyphs[0].height
+                    : Math.max(7, Math.round(cl.height * 0.76 * 10) / 10);
+                  const clContent = (cl.visual_runs && cl.visual_runs.length > 0)
+                    ? renderVisualRunsHtml(cl.visual_runs, isPrimary)
+                    : renderLineText(cl.text, cl.is_drop_cap);
+                  return `<div class="tok-table-cell-line" style="position: absolute; top: ${clTop.toFixed(2)}pt; left: 2pt; right: 2pt; height: ${Math.max(1, cl.height).toFixed(2)}pt; line-height: ${Math.max(1, cl.height).toFixed(2)}pt; font-family: ${clFont.fontFamily}; font-size: ${clSize.toFixed(2)}pt;${cell.is_header || row.is_header ? ' font-weight: 700;' : ''} direction: ${cl.is_rtl ? 'rtl' : 'ltr'}; text-align: ${cl.is_rtl ? 'right' : 'left'}; white-space: nowrap; overflow: hidden;">${clContent}</div>`;
+                })
+                .join('');
+              return `<div class="tok-table-cell" style="position: absolute; left: ${cell.rect.x.toFixed(2)}pt; top: ${cell.rect.y.toFixed(2)}pt; width: ${cell.rect.width.toFixed(2)}pt; height: ${cell.rect.height.toFixed(2)}pt; border-inline-end: 0.4pt solid rgba(40,40,40,0.4); box-sizing: border-box; overflow: hidden;">${cellLinesHtml}</div>`;
+            })
+            .join('');
+          const topBorder = row.draw_top_rule ? 'border-top: 0.6pt solid rgba(40,40,40,0.65);' : '';
+          const headerBg = row.is_header ? 'background: rgba(148,163,184,0.12);' : '';
+          return `<div class="tok-line-box tok-table-row" data-line-index="${line.line_index}"${paraAttr} style="position: absolute; top: ${rowTop.toFixed(2)}pt; left: 0; width: ${rowW.toFixed(2)}pt; height: ${rowH.toFixed(2)}pt; ${topBorder} border-bottom: 0.5pt solid rgba(40,40,40,0.55); border-inline-start: 0.4pt solid rgba(40,40,40,0.4); ${headerBg} box-sizing: border-box;">${cellsHtml}</div>`;
+        }
+        if (line.inline_image) {
+          const img = line.inline_image;
+          const imgTop = Math.max(0, line.baseline_y - line.height);
+          const dpi = Math.round(Math.min(img.effective_dpi_x, img.effective_dpi_y));
+          const lowDpiClass = dpi > 0 && dpi < 300 ? ' tok-low-dpi' : '';
+          const paraAttr = line.paragraph_id ? ` data-para-id="${escapeHtml(String(line.paragraph_id))}"` : '';
+          return `<div class="tok-line-box tok-placed-image tok-inline-image${lowDpiClass}" data-line-index="${line.line_index}"${paraAttr} data-asset-path="${escapeHtml(img.asset_path)}" data-dpi="${dpi}" style="position: absolute; top: ${imgTop.toFixed(2)}pt; left: ${img.rect.x.toFixed(2)}pt; width: ${img.rect.width.toFixed(2)}pt; height: ${img.rect.height.toFixed(2)}pt; overflow: hidden; box-sizing: border-box;">${renderPlacedImageInner(img.asset_path, dpi)}</div>`;
+        }
         let boxLeft = line.x_offset || 0;
         let boxRight = widthPt;
         // The engine places every glyph. A right-to-left line that stops short of the
@@ -482,6 +530,23 @@ export function layoutToPageDescriptors(pages: PageLayoutBox[], lineRuns?: LineR
         return `<div class="tok-line-box tok-line" data-line-index="${line.line_index}"${paraAttr} data-baseline-y="${line.baseline_y}" data-line-height="${line.height}" data-line-width="${line.width}" data-align="${lineAlign}"${isJustifiedLine ? ' data-justify="1"' : ''}${hjAttrs}${fitAttrs} style="position: absolute; top: ${topOffsetPt.toFixed(2)}pt; ${boxBoundsStyle} height: ${lineHPt.toFixed(2)}pt; line-height: ${lineHPt.toFixed(2)}pt; text-align: ${textAlignCss}; ${fontStyle}${colorStyle} direction: ${line.is_rtl ? 'rtl' : 'ltr'}; font-feature-settings: 'kern' 1, 'mark' 1, 'mkmk' 1; text-rendering: optimizeLegibility; -webkit-font-smoothing: antialiased; white-space: nowrap !important; overflow: visible; contain: layout style;">${contentHtml}</div>`;
       }).join('\n');
 
+      let oversetLines = frame.overset_lines ?? 0;
+      let oversetChars = frame.overset_chars ?? 0;
+      let firstOversetParaId = '';
+      for (const line of frame.lines || []) {
+        if (line.baseline_y > heightPt + 1) {
+          oversetLines += 1;
+          oversetChars += (line.text || '').length;
+          if (!firstOversetParaId && line.paragraph_id) {
+            firstOversetParaId = String(line.paragraph_id);
+          }
+        }
+      }
+      const hasOverset = Boolean(frame.has_overset || oversetLines > 0);
+      const oversetAttrs = hasOverset
+        ? ` data-overset="true" data-overset-lines="${oversetLines}" data-overset-chars="${oversetChars}"${firstOversetParaId ? ` data-overset-para-id="${escapeHtml(firstOversetParaId)}"` : ''}`
+        : '';
+
       const emptyNotice = (!frame.lines || frame.lines.length === 0)
         ? `<div class="tok-frame-empty" style="font-size: 10px; color: var(--tok-text-muted); font-style: italic; text-align: center; padding-top: 15px;">[אין טקסט בעמוד זה]</div>`
         : '';
@@ -495,7 +560,7 @@ export function layoutToPageDescriptors(pages: PageLayoutBox[], lineRuns?: LineR
              data-rect-x="${frame.rect.x}"
              data-rect-y="${frame.rect.y}"
              data-rect-w="${frame.rect.width}"
-             data-rect-h="${frame.rect.height}"
+             data-rect-h="${frame.rect.height}"${oversetAttrs}
              style="position: absolute; left: ${leftPt.toFixed(2)}pt; top: ${topPt.toFixed(2)}pt; width: ${widthPt.toFixed(2)}pt; height: ${heightPt.toFixed(2)}pt; overflow: hidden;">
           <div class="tok-frame-inner" style="position: relative; width: 100%; height: 100%;">
             ${separatorRuleHtml}
@@ -535,7 +600,7 @@ const BUILTIN_ORNAMENT_SVGS: Record<string, string> = {
       .map((img) => {
         const dpi = Math.round(Math.min(img.effective_dpi_x, img.effective_dpi_y));
         const lowDpiClass = dpi > 0 && dpi < 300 ? ' tok-low-dpi' : '';
-        return `<div class="tok-placed-image${lowDpiClass}" data-asset-path="${escapeHtml(img.asset_path)}" data-dpi="${dpi}" style="position: absolute; left: ${img.rect.x.toFixed(2)}pt; top: ${img.rect.y.toFixed(2)}pt; width: ${img.rect.width.toFixed(2)}pt; height: ${img.rect.height.toFixed(2)}pt; border: 0.5pt dashed rgba(100,116,139,0.55); background: rgba(148,163,184,0.08); display: flex; align-items: center; justify-content: center; overflow: hidden; box-sizing: border-box; pointer-events: none;"><span style="font-size: 7pt; color: #475569; direction: ltr; text-align: center; padding: 2pt;">${escapeHtml(img.asset_path)} (${dpi} DPI)</span></div>`;
+        return `<div class="tok-placed-image${lowDpiClass}" data-asset-path="${escapeHtml(img.asset_path)}" data-dpi="${dpi}" style="position: absolute; left: ${img.rect.x.toFixed(2)}pt; top: ${img.rect.y.toFixed(2)}pt; width: ${img.rect.width.toFixed(2)}pt; height: ${img.rect.height.toFixed(2)}pt; overflow: hidden; box-sizing: border-box; pointer-events: none;">${renderPlacedImageInner(img.asset_path, dpi)}</div>`;
       })
       .join('\n');
 
@@ -549,12 +614,37 @@ const BUILTIN_ORNAMENT_SVGS: Record<string, string> = {
       })
       .join('\n');
 
+    const rh = pageBox.running_header;
+    let runningHeaderHtml = '';
+    if (rh && !rh.suppressed && ((rh.text && rh.text.trim().length > 0) || (rh.folio_text && rh.folio_position !== 'Omit'))) {
+      const rhH = Math.max(12, rh.height_pt || 14).toFixed(2);
+      const folio = rh.folio_position !== 'Omit' && rh.folio_text ? rh.folio_text.trim() : '';
+      const headerText = (rh.text || '').trim();
+      const pos = rh.folio_position || 'OuterMargin';
+      // Where the engine placed the header (the PDF uses the same numbers); older
+      // layouts without placement keep the fixed band at the top of the page.
+      const placed = typeof rh.baseline_y === 'number' && rh.baseline_y > 0 && (rh.right_x ?? 0) > (rh.left_x ?? 0);
+      const rhSize = placed && rh.font_size_pt ? rh.font_size_pt : 9;
+      const rhBox = placed
+        ? `top: ${(rh.baseline_y! - rhSize).toFixed(2)}pt; left: ${rh.left_x!.toFixed(2)}pt; width: ${(rh.right_x! - rh.left_x!).toFixed(2)}pt; height: ${(rhSize * 1.3).toFixed(2)}pt; line-height: ${(rhSize * 1.3).toFixed(2)}pt; font-size: ${rhSize.toFixed(2)}pt; font-family: ${formatEngineFont(rh.font_family || undefined, true).fontFamily}; color: #000;`
+        : `top: 10pt; left: 48pt; right: 48pt; height: ${rhH}pt; line-height: ${rhH}pt; font-family: ${ENGINE_FONT_STACK}; font-size: 9pt; color: var(--tok-ink-soft, #444); border-bottom: 0.4pt solid rgba(40,40,40,0.22);`;
+      if (!folio || pos === 'Centered') {
+        const combined = folio && headerText ? `${headerText} · ${folio}` : (headerText || folio);
+        runningHeaderHtml = `<div class="tok-running-header" data-layer-id="decorations" data-recto="${rh.is_recto ? 'true' : 'false'}" style="position: absolute; ${rhBox} text-align: center; direction: rtl; pointer-events: none; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${escapeHtml(combined)}</div>`;
+      } else {
+        const folioOnLeft = (pos === 'OuterMargin' && rh.is_recto) || (pos === 'InnerSpine' && !rh.is_recto);
+        const leftSlot = folioOnLeft ? `<span class="tok-rh-folio" style="flex:0 0 auto;">${escapeHtml(folio)}</span>` : '<span style="flex:0 0 auto;"></span>';
+        const rightSlot = !folioOnLeft ? `<span class="tok-rh-folio" style="flex:0 0 auto;">${escapeHtml(folio)}</span>` : '<span style="flex:0 0 auto;"></span>';
+        runningHeaderHtml = `<div class="tok-running-header" data-layer-id="decorations" data-recto="${rh.is_recto ? 'true' : 'false'}" style="position: absolute; ${rhBox} display: flex; align-items: center; justify-content: space-between; gap: 8pt; direction: ltr; pointer-events: none;">${leftSlot}<span class="tok-rh-text" dir="rtl" style="flex:1;min-width:0;text-align:center;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(headerText)}</span>${rightSlot}</div>`;
+      }
+    }
+
     const htmlContent = `
       <div class="tok-page-layout-rust" data-page-index="${pageIndex}" style="position: relative; width: 100%; height: 100%; overflow: hidden;">
+        ${runningHeaderHtml}
         ${columnRulesHtml}
         ${imagesHtml}
         ${ornamentsHtml}
-        ${renderRunningHeaderHtml(pageBox.running_header, pageWidth)}
         ${framesHtml}
       </div>
     `;
@@ -564,7 +654,8 @@ const BUILTIN_ORNAMENT_SVGS: Record<string, string> = {
       gematriaNumber,
       widthPt: pageWidth,
       heightPt: pageHeight,
-      htmlContent
+      htmlContent,
+      layoutBox: pageBox
     };
   });
 }

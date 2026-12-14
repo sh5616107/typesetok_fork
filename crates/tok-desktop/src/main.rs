@@ -3,6 +3,7 @@
 mod assets;
 mod commands;
 mod fonts;
+mod jumplist;
 mod logger;
 mod otzaria;
 mod plugins;
@@ -34,6 +35,31 @@ fn find_startup_file_arg() -> Option<String> {
             .is_some_and(|ext| ext.eq_ignore_ascii_case("tok"))
             || p.is_file()
     })
+}
+
+fn find_startup_action_arg() -> Option<String> {
+    env::args()
+        .skip(1)
+        .find_map(|arg| jumplist::parse_jump_action_arg(&arg))
+}
+
+fn initial_window_bg(
+    settings: &std::collections::BTreeMap<String, String>,
+) -> tauri::window::Color {
+    let is_dark = settings
+        .get("tok_theme_settings")
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+        .and_then(|v| {
+            v.get("paletteId")
+                .and_then(|p| p.as_str())
+                .map(|s| s.to_string())
+        })
+        .is_some_and(|p| p == "dark" || p == "midnight" || p == "obsidian");
+    if is_dark {
+        tauri::window::Color(0x18, 0x16, 0x13, 255)
+    } else {
+        tauri::window::Color(0xF4, 0xEF, 0xE4, 255)
+    }
 }
 
 fn build_init_script(bootstrap: &BootstrapPayload, trace_enabled: bool) -> String {
@@ -96,7 +122,17 @@ fn main() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
-            if let Some(file_arg) = args.iter().skip(1).find(|arg| {
+            let action_arg = args
+                .iter()
+                .skip(1)
+                .find_map(|arg| jumplist::parse_jump_action_arg(arg));
+            if let Some(action) = action_arg {
+                let _ = app.emit_to(
+                    "main",
+                    "tok:event",
+                    serde_json::json!({ "type": "jump-action", "action": action }),
+                );
+            } else if let Some(file_arg) = args.iter().skip(1).find(|arg| {
                 if arg.starts_with('-') {
                     return false;
                 }
@@ -140,15 +176,23 @@ fn main() {
             let settings_snapshot = settings_store.snapshot();
 
             let startup_file = find_startup_file_arg();
+            let startup_action = if startup_file.is_none() {
+                find_startup_action_arg()
+            } else {
+                None
+            };
             let mut path_policy = PathPolicy::new(projects_dir);
             if let Some(ref sf) = startup_file {
                 path_policy.authorize_path(&PathBuf::from(sf));
             }
 
+            jumplist::refresh_jump_list_async(settings_snapshot.clone(), reg_info.language.clone());
+
             let bootstrap = BootstrapPayload {
                 platform: "tauri",
                 install_language: reg_info.language.clone(),
                 startup_file: startup_file.clone(),
+                startup_action: startup_action.clone(),
                 settings: settings_snapshot,
                 capabilities: SUPPORTED_CAPABILITIES.to_vec(),
             };
@@ -166,6 +210,8 @@ fn main() {
                 logger,
                 is_dirty: AtomicBool::new(false),
                 startup_file,
+                startup_action,
+                install_language: reg_info.language.clone(),
                 user_data_dir: user_data_dir.clone(),
                 fonts_dir: user_data_dir.join("fonts"),
                 draft_recovery_path: user_data_dir.join("draft_recovery.json"),
@@ -178,6 +224,7 @@ fn main() {
             let webview_data_dir = user_data_dir.join("EBWebView");
             let _ = std::fs::create_dir_all(&webview_data_dir);
 
+            let bg_color = initial_window_bg(&bootstrap.settings);
             let win_builder =
                 WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
                     .title("TypesetOK")
@@ -185,7 +232,9 @@ fn main() {
                     .min_inner_size(1024.0, 700.0)
                     .decorations(false)
                     .shadow(true)
-                    .visible(false)
+                    .maximized(true)
+                    .visible(true)
+                    .background_color(bg_color)
                     .data_directory(webview_data_dir)
                     .initialization_script(&init_script);
 
@@ -206,8 +255,6 @@ fn main() {
                     .is_some_and(|s| s.trace_enabled());
                 trace_milestone(trace_enabled, "main-ready-to-show", None);
                 if let Some(win) = app.get_webview_window("main") {
-                    let _ = win.maximize();
-                    let _ = win.show();
                     let _ = win.set_focus();
                 }
                 trace_milestone(trace_enabled, "main-shown", None);
@@ -242,6 +289,7 @@ fn main() {
             commands::tok_get_app_info,
             commands::tok_get_projects_dir,
             commands::tok_get_startup_file,
+            commands::tok_get_startup_action,
             commands::tok_open_external,
             commands::tok_close_window,
             commands::tok_minimize_window,
@@ -261,6 +309,10 @@ fn main() {
             commands::tok_read_import_file,
             commands::tok_decompress_raw,
             commands::tok_typeset_document,
+            commands::tok_apply_transaction,
+            commands::tok_undo,
+            commands::tok_redo,
+            commands::tok_can_undo_redo,
             commands::tok_render_pdf,
             commands::tok_render_pdf_preview,
             commands::tok_render_html,
@@ -269,6 +321,8 @@ fn main() {
             commands::tok_load_draft_recovery,
             commands::tok_clear_draft_recovery,
             commands::tok_get_plugins,
+            commands::tok_list_prepress_plugins,
+            commands::tok_run_prepress_plugins,
             commands::tok_reload_plugins,
             commands::tok_toggle_plugin,
             commands::tok_open_plugins_folder,
@@ -286,6 +340,7 @@ fn main() {
             commands::tok_open_release_url,
             commands::tok_download_update,
             commands::tok_apply_update,
+            commands::tok_start_updater_window,
             commands::tok_inspect_offline_update,
             commands::tok_scan_usb_updates,
             commands::tok_configure_heading_numbering,
@@ -302,7 +357,6 @@ fn main() {
             commands::tok_apply_preflight_waivers,
             commands::tok_list_local_ornaments,
             commands::tok_import_local_ornament,
-            commands::tok_import_docx_enhanced,
             commands::tok_import_docx_file,
             commands::tok_proofread_sacred_text,
             commands::tok_vocalize_text,

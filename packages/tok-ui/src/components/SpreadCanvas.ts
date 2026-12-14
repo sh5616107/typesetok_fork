@@ -1,13 +1,24 @@
 import { drawLineGuides } from './baselineGuides';
-import { PageDescriptor, PageDomVirtualizer, computeActiveWindow } from 'tok-viewer';
+import { PageDescriptor, computeActiveWindow } from 'tok-viewer';
+import { CanvasPageRenderer, type RendererMode } from './CanvasPageRenderer.js';
+import type { PageLayoutBox } from '../engine/typesetBridge.js';
 import { SelectionMode, TextFrameData, createDefaultPageNumbering } from '../types';
 import type { PageNumberingSettings } from '../types';
 import { formatPageNumber } from '../gematria';
 import { t, tf, i18n } from '../i18n';
-import { el, icon, iconButton, button } from '../ui';
+import { el, icon, iconButton } from '../ui';
+import type { IconName } from '../icons';
 import { alignFrames, FrameAlignType, FrameRect } from '../utils/frameAlignment';
 import { hostSettings } from '../platform/hostSettings.js';
 import { fitJustifiedLines } from '../engine/lineFit';
+import {
+  getStageBarTier,
+  getCapsuleTier,
+  clampFloatingRect,
+  computeCapsulePopoverPosition,
+  computeCanvasPadding,
+  type StageBarTier
+} from '../utils/responsiveLayout';
 
 /**
  * Spread geometry for a right-to-left bound book.
@@ -43,6 +54,8 @@ export const PAGE_WIDTH_PX = 480;
 export const PAGE_HEIGHT_PX = 678;
 export const MIN_ZOOM = 25;
 export const MAX_ZOOM = 400;
+const MM_TO_PT = 72 / 25.4;
+const PT_TO_MM = 25.4 / 72;
 
 /** Zoom (percent) at which a full spread fits the visible canvas area. */
 export function fitZoom(viewportWidth: number, viewportHeight: number, pageWidth = PAGE_WIDTH_PX, pageHeight = PAGE_HEIGHT_PX, isSinglePage = false): number {
@@ -51,8 +64,8 @@ export function fitZoom(viewportWidth: number, viewportHeight: number, pageWidth
   const pageHPx = pageHeight * ptToPx;
   const targetW = isSinglePage ? pageWPx : (2 * pageWPx);
 
-  const availW = Math.max(100, viewportWidth - 36);
-  const availH = Math.max(100, viewportHeight - 50);
+  const availW = Math.max(100, viewportWidth - 40);
+  const availH = Math.max(100, viewportHeight - 124);
 
   const z = Math.min(availW / targetW, availH / pageHPx) * 100;
   if (!Number.isFinite(z)) return 100;
@@ -99,6 +112,9 @@ export interface SpreadCanvasCallbacks {
   onZoomChange?: (zoomPercent: number) => void;
   /** User clicked on an interactive text frame on the canvas. */
   onSelectFrameFlow?: (flowId: string, paraId?: string) => void;
+  /** User clicked on a placed image or table on the canvas. */
+  onSelectImage?: (info: { assetPath: string; dpi: number }) => void;
+  onSelectTable?: (paraId?: string) => void;
   /** User double clicked on an interactive text frame on the canvas. */
   onFrameDoubleClick?: (flowId: string, paraId?: string, frameEl?: HTMLElement) => void;
   /** Floating editing capsule actions. */
@@ -106,6 +122,12 @@ export interface SpreadCanvasCallbacks {
   onInsertChar?: (char: string) => void;
   onInsertOrnament?: () => void;
   onSetParagraphStyle?: (styleId: string) => void;
+  /** User dragged a margin/column guide directly on the canvas. */
+  onMarginsDragChange?: (margins: CanvasMargins, commit: boolean) => void;
+  /** User dragged or resized a text frame on the canvas. */
+  onFrameGeometryChange?: (geometry: TextFrameData, commit: boolean) => void;
+  /** User toggled Split Book View to inspect two locations in the same book side by side. */
+  onToggleSplitBook?: () => void;
 }
 
 export class SpreadCanvas {
@@ -136,10 +158,23 @@ export class SpreadCanvas {
   private selectedFrameId: string | null = null;
   private selectedFrameIds: Set<string> = new Set();
   private frameRects: Map<string, FrameRect> = new Map();
+  private frameOverrides: Record<string, Partial<TextFrameData>> = {};
+
+  public setFrameOverrides(overrides: Record<string, Partial<TextFrameData>> | undefined): void {
+    this.frameOverrides = overrides ? { ...overrides } : {};
+    for (const [id, geom] of Object.entries(this.frameOverrides)) {
+      this.applyFrameGeometry({ ...geom, id });
+    }
+  }
+
+  private getSheetPxToPt(sheet: HTMLElement, sheetRect: DOMRect, zoom: number): number {
+    const widthPt = parseFloat(sheet.dataset.widthPt || '') || PAGE_WIDTH_PX;
+    const unscaledPx = sheetRect.width / (zoom || 1);
+    return unscaledPx > 0 ? widthPt / unscaledPx : 72 / 96;
+  }
   private lockedFrameIds: Set<string> = new Set();
   private activeInlineEditEl: HTMLElement | null = null;
   private activeInlineEditFrame: HTMLElement | null = null;
-  private virtualizer: PageDomVirtualizer;
   private layerVisibility: Record<string, boolean> = {
     'text-main': true,
     'text-commentary': true,
@@ -163,18 +198,36 @@ export class SpreadCanvas {
   private baselineOffsetPt = 48;
   private pageNumbering: PageNumberingSettings | null = createDefaultPageNumbering();
   private resizeObserver: ResizeObserver | null = null;
+  private shellResizeObserver: ResizeObserver | null = null;
   private onWindowPointerMove: ((e: PointerEvent) => void) | null = null;
   private onWindowPointerUp: (() => void) | null = null;
+  private onDocPointerDown: ((e: PointerEvent) => void) | null = null;
+  private onDocKeyDown: ((e: KeyboardEvent) => void) | null = null;
   private sheetEntries: Map<number, { sheet: HTMLElement; page: PageDescriptor; position: number; hydrated: boolean }> = new Map();
+  private rendererMode: RendererMode = 'dom';
+  private canvasRenderers: Map<number, CanvasPageRenderer> = new Map();
+
+  public getRendererMode(): RendererMode {
+    return this.rendererMode;
+  }
+
+  public setRendererMode(mode: RendererMode): void {
+    if (this.rendererMode === mode) return;
+    this.rendererMode = mode;
+    for (const r of this.canvasRenderers.values()) {
+      r.destroy();
+    }
+    this.canvasRenderers.clear();
+    if (this.pages.length > 0) {
+      this.renderSpreads();
+    }
+  }
 
   constructor(callbacks: SpreadCanvasCallbacks) {
     this.callbacks = callbacks;
     this.element = el('div', 'tok-canvas-shell');
     this.scroller = el('main', 'tok-canvas-container', { dir: 'rtl', tabindex: '-1' });
     this.element.appendChild(this.scroller);
-
-    const virtualizerHost = el('div', 'tok-virtualizer-host', { 'aria-hidden': 'true', style: 'display:none;' });
-    this.virtualizer = new PageDomVirtualizer(virtualizerHost);
 
     this.renderContainer();
     this.bindEvents();
@@ -197,6 +250,9 @@ export class SpreadCanvas {
 
     i18n.onChange(() => {
       this.scroller.setAttribute('aria-label', t('canvasAria'));
+      this.syncResponsiveBars();
+      this.updateStageBar();
+      this.syncStageViewTrigger();
       if (this.pages.length) this.renderSpreads();
     });
 
@@ -207,7 +263,31 @@ export class SpreadCanvas {
         }
       });
       this.resizeObserver.observe(this.scroller);
+
+      this.shellResizeObserver = new ResizeObserver(() => {
+        this.syncResponsiveBars();
+      });
+      this.shellResizeObserver.observe(this.element);
     }
+
+    this.onDocPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (this.capsulePopover && target && !this.capsuleEl.contains(target)) {
+        this.closeCapsulePopover();
+      }
+      if (this.stageMenuPopover && target && !this.zoomHud.contains(target)) {
+        this.closeStageMenu();
+      }
+    };
+    this.onDocKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (this.capsulePopover) this.closeCapsulePopover();
+        if (this.stageMenuPopover) this.closeStageMenu();
+      }
+    };
+    document.addEventListener('pointerdown', this.onDocPointerDown);
+    document.addEventListener('keydown', this.onDocKeyDown);
+    requestAnimationFrame(() => this.syncResponsiveBars());
   }
 
   public destroy(): void {
@@ -223,6 +303,10 @@ export class SpreadCanvas {
       this.resizeObserver.disconnect();
       this.resizeObserver = null;
     }
+    if (this.shellResizeObserver) {
+      this.shellResizeObserver.disconnect();
+      this.shellResizeObserver = null;
+    }
     if (this.onWindowPointerMove) {
       window.removeEventListener('pointermove', this.onWindowPointerMove);
       this.onWindowPointerMove = null;
@@ -231,13 +315,20 @@ export class SpreadCanvas {
       window.removeEventListener('pointerup', this.onWindowPointerUp);
       this.onWindowPointerUp = null;
     }
+    if (this.onDocPointerDown) {
+      document.removeEventListener('pointerdown', this.onDocPointerDown);
+      this.onDocPointerDown = null;
+    }
+    if (this.onDocKeyDown) {
+      document.removeEventListener('keydown', this.onDocKeyDown);
+      this.onDocKeyDown = null;
+    }
     this.sheetEntries.clear();
-    this.virtualizer.destroy();
+    for (const r of this.canvasRenderers.values()) {
+      r.destroy();
+    }
+    this.canvasRenderers.clear();
     this.element.remove();
-  }
-
-  public getVirtualizer(): PageDomVirtualizer {
-    return this.virtualizer;
   }
 
   public getActiveWindow(): { start: number; end: number } {
@@ -274,10 +365,11 @@ export class SpreadCanvas {
 
   public setPages(pages: PageDescriptor[], activeIndex = 0): void {
     this.pages = pages;
+    if (pages.length === 0) {
+      this.hasAutoFitted = false;
+    }
     this.activePageIndex = activeIndex;
     this.lastReportedPage = activeIndex;
-    this.virtualizer.setPages(pages);
-    this.virtualizer.updateActiveWindow(activeIndex);
     this.renderSpreads();
     // After layout: fit the first spread to the window once, then reveal the active page.
     requestAnimationFrame(() => {
@@ -308,7 +400,6 @@ export class SpreadCanvas {
 
   public scrollToPage(pageIndex: number): void {
     this.activePageIndex = pageIndex;
-    this.virtualizer.updateActiveWindow(pageIndex);
     this.syncActiveVirtualWindow();
     // While the smooth scroll runs, the pages it passes must not be reported; the
     // target is reported right away and tracking resumes once scrolling settles.
@@ -366,11 +457,51 @@ export class SpreadCanvas {
   private zoomHud!: HTMLElement;
   private zoomDisplayBtn!: HTMLButtonElement;
   private stageViewMode: StageViewMode = 'spread';
+  private stageTier: StageBarTier = 'full';
   private stagePageInput!: HTMLInputElement;
   private stageTotalEl!: HTMLElement;
   private stageViewBtns: Map<StageViewMode, HTMLButtonElement> = new Map();
+  private stageViewMenuBtns: Map<StageViewMode, HTMLButtonElement> = new Map();
+  private stageViewTriggerBtn?: HTMLButtonElement;
+  private stageViewTriggerLabel?: HTMLElement;
+  private stageViewTriggerIcon?: HTMLElement;
+  private stageMenuPopover: HTMLElement | null = null;
+  private splitBookBtn?: HTMLButtonElement;
+  private splitBookMenuBtn?: HTMLButtonElement;
+  private splitBookActive = false;
+
+  public getActivePageIndex(): number {
+    return this.activePageIndex;
+  }
+
+  public setSplitBookActive(active: boolean): void {
+    this.splitBookActive = active;
+    if (this.splitBookBtn) {
+      this.splitBookBtn.setAttribute('aria-pressed', String(active));
+    }
+    if (this.splitBookMenuBtn) {
+      this.splitBookMenuBtn.setAttribute('aria-pressed', String(active));
+    }
+    this.closeCapsulePopover();
+    this.closeStageMenu();
+    requestAnimationFrame(() => this.syncResponsiveBars());
+  }
   private capsuleEl!: HTMLElement;
   private capsulePopover: HTMLElement | null = null;
+
+  private getStageViewMeta(mode: StageViewMode): { label: string; icon: IconName } {
+    const isHe = i18n.getLanguage() === 'he';
+    switch (mode) {
+      case 'page':
+        return { label: isHe ? 'עמוד' : 'Page', icon: 'pages' };
+      case 'spread':
+        return { label: isHe ? 'פריסה' : 'Spread', icon: 'templateBook' };
+      case 'grid':
+        return { label: isHe ? 'רשת' : 'Grid', icon: 'layers' };
+      case 'continuous':
+        return { label: isHe ? 'רציף' : 'Scroll', icon: 'list' };
+    }
+  }
 
   public setStageViewMode(mode: StageViewMode): void {
     if (this.stageViewMode === mode) return;
@@ -381,6 +512,11 @@ export class SpreadCanvas {
     this.stageViewBtns.forEach((btn, m) => {
       btn.setAttribute('aria-pressed', String(m === mode));
     });
+    this.stageViewMenuBtns.forEach((btn, m) => {
+      btn.setAttribute('aria-pressed', String(m === mode));
+    });
+    this.syncStageViewTrigger();
+    this.closeStageMenu();
     this.renderSpreads();
     if (mode === 'grid') {
       this.setZoom(35);
@@ -393,13 +529,31 @@ export class SpreadCanvas {
     return this.stageViewMode;
   }
 
+  private syncStageViewTrigger(): void {
+    const meta = this.getStageViewMeta(this.stageViewMode);
+    if (this.stageViewTriggerLabel) {
+      this.stageViewTriggerLabel.textContent = meta.label;
+    }
+    if (this.stageViewTriggerIcon) {
+      this.stageViewTriggerIcon.replaceChildren(icon(meta.icon, 13));
+    }
+    if (this.stageViewTriggerBtn) {
+      const isHe = i18n.getLanguage() === 'he';
+      this.stageViewTriggerBtn.title = isHe ? `תצוגת עמודים: ${meta.label}` : `Page View: ${meta.label}`;
+    }
+  }
+
   private updateStageBar(): void {
     if (this.stagePageInput) {
       this.stagePageInput.value = String(this.pages.length ? this.activePageIndex + 1 : 0);
       this.stagePageInput.max = String(Math.max(1, this.pages.length));
     }
     if (this.stageTotalEl) {
-      this.stageTotalEl.textContent = `מתוך ${this.pages.length}`;
+      const isCompact = this.stageTier !== 'full';
+      const isHe = i18n.getLanguage() === 'he';
+      this.stageTotalEl.textContent = isCompact
+        ? `/ ${this.pages.length}`
+        : `${isHe ? 'מתוך' : 'of'} ${this.pages.length}`;
     }
   }
 
@@ -423,6 +577,7 @@ export class SpreadCanvas {
 
   /** Zooms so one full spread fits the visible area. */
   public fitToWindow(): void {
+    if (this.scroller.clientWidth <= 0 || this.scroller.clientHeight <= 0) return;
     const pageIndex = this.activePageIndex;
     const page = this.pages[pageIndex] || this.pages[0];
     const pageWidth = page?.widthPt || PAGE_WIDTH_PX;
@@ -466,6 +621,112 @@ export class SpreadCanvas {
     guideEl.style.left = `${left}mm`;
     guideEl.style.right = `${right}mm`;
     guideEl.style.inset = `${top}mm ${right}mm ${bottom}mm ${left}mm`;
+    this.ensureMarginDragHandles(guideEl, pageIndex);
+  }
+
+  private ensureMarginDragHandles(guideEl: HTMLElement, pageIndex: number): void {
+    if (guideEl.dataset.handlesAttached === 'true') return;
+    guideEl.dataset.handlesAttached = 'true';
+
+    const edges: Array<{ edge: 'top' | 'bottom' | 'left' | 'right'; css: string }> = [
+      { edge: 'top', css: 'top:-3px;left:0;right:0;height:6px;cursor:ns-resize;' },
+      { edge: 'bottom', css: 'bottom:-3px;left:0;right:0;height:6px;cursor:ns-resize;' },
+      { edge: 'left', css: 'top:0;bottom:0;left:-3px;width:6px;cursor:ew-resize;' },
+      { edge: 'right', css: 'top:0;bottom:0;right:-3px;width:6px;cursor:ew-resize;' },
+    ];
+
+    for (const { edge, css } of edges) {
+      const handle = el('div', `tok-margin-handle tok-margin-handle-${edge}`, {
+        'data-margin-edge': edge,
+        style: `position:absolute;${css}pointer-events:auto;background:transparent;z-index:12;`,
+      });
+      handle.addEventListener('mouseenter', () => {
+        handle.style.background = 'rgba(37, 99, 235, 0.28)';
+      });
+      handle.addEventListener('mouseleave', () => {
+        if (!handle.dataset.dragging) handle.style.background = 'transparent';
+      });
+      handle.addEventListener('mousedown', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        handle.dataset.dragging = '1';
+        const isRecto = isRectoPage(pageIndex);
+        const startX = e.clientX;
+        const startY = e.clientY;
+        const startMargins = this.getMargins();
+        const scale = Math.max(0.1, (this.zoomPercent || 100) / 100);
+        const pxPerMm = (96 / 25.4) * scale;
+
+        const readout = el('div', 'tok-margin-readout', {
+          style: [
+            'position:fixed',
+            `left:${e.clientX + 12}px`,
+            `top:${e.clientY + 12}px`,
+            'background:var(--tok-bg-surface-1, #0f172a)',
+            'color:var(--tok-text-inverse, #fff)',
+            'background:#0f172a',
+            'color:#ffffff',
+            'padding:3px 8px',
+            'border-radius:4px',
+            'font-size:11px',
+            'font-weight:600',
+            'pointer-events:none',
+            'z-index:9999',
+          ].join(';'),
+        });
+        document.body.appendChild(readout);
+
+        const clampMm = (v: number) => Math.round(Math.max(4, Math.min(80, v)) * 10) / 10;
+
+        const onMove = (me: MouseEvent) => {
+          const dxMm = (me.clientX - startX) / pxPerMm;
+          const dyMm = (me.clientY - startY) / pxPerMm;
+          let activeValMm = 0;
+          if (edge === 'top') {
+            activeValMm = clampMm(startMargins.marginTopMm + dyMm);
+            this.margins.marginTopMm = activeValMm;
+          } else if (edge === 'bottom') {
+            activeValMm = clampMm(startMargins.marginBottomMm - dyMm);
+            this.margins.marginBottomMm = activeValMm;
+          } else if (edge === 'left') {
+            if (isRecto) {
+              activeValMm = clampMm(startMargins.marginInsideMm + dxMm);
+              this.margins.marginInsideMm = activeValMm;
+            } else {
+              activeValMm = clampMm(startMargins.marginOutsideMm + dxMm);
+              this.margins.marginOutsideMm = activeValMm;
+            }
+          } else {
+            if (isRecto) {
+              activeValMm = clampMm(startMargins.marginOutsideMm - dxMm);
+              this.margins.marginOutsideMm = activeValMm;
+            } else {
+              activeValMm = clampMm(startMargins.marginInsideMm - dxMm);
+              this.margins.marginInsideMm = activeValMm;
+            }
+          }
+          const pt = activeValMm * (72 / 25.4);
+          readout.textContent = `${activeValMm.toFixed(1)} mm (${pt.toFixed(1)} pt)`;
+          readout.style.left = `${me.clientX + 12}px`;
+          readout.style.top = `${me.clientY + 12}px`;
+          this.updateGuides();
+          this.callbacks.onMarginsDragChange?.(this.getMargins(), false);
+        };
+
+        const onUp = () => {
+          delete handle.dataset.dragging;
+          handle.style.background = 'transparent';
+          readout.remove();
+          document.removeEventListener('mousemove', onMove);
+          document.removeEventListener('mouseup', onUp);
+          this.callbacks.onMarginsDragChange?.(this.getMargins(), true);
+        };
+
+        document.addEventListener('mousemove', onMove);
+        document.addEventListener('mouseup', onUp);
+      });
+      guideEl.appendChild(handle);
+    }
   }
 
   public setBaselineGrid(pt: number, offsetPt?: number): void {
@@ -546,6 +807,114 @@ export class SpreadCanvas {
     this.pageNumbering = settings ? { ...settings } : createDefaultPageNumbering();
   }
 
+  private closeCapsulePopover(): void {
+    if (this.capsulePopover) {
+      this.capsulePopover.remove();
+      this.capsulePopover = null;
+    }
+  }
+
+  private closeStageMenu(): void {
+    if (this.stageMenuPopover) {
+      this.stageMenuPopover.remove();
+      this.stageMenuPopover = null;
+    }
+    this.stageViewTriggerBtn?.setAttribute('aria-expanded', 'false');
+  }
+
+  private positionPopoverRelativeToHost(
+    popover: HTMLElement,
+    anchorBtn: HTMLElement,
+    hostBar: HTMLElement,
+    prefer: 'down' | 'up'
+  ): void {
+    popover.style.visibility = 'hidden';
+    hostBar.appendChild(popover);
+
+    const stageRect = this.element.getBoundingClientRect();
+    const hostRect = hostBar.getBoundingClientRect();
+    const anchorRect = anchorBtn.getBoundingClientRect();
+    const popWidth = popover.offsetWidth || 160;
+    const popHeight = popover.offsetHeight || 120;
+
+    if (stageRect.width > 0 && stageRect.height > 0) {
+      const pos = computeCapsulePopoverPosition({
+        anchorInContainer: {
+          left: anchorRect.left - stageRect.left,
+          top: anchorRect.top - stageRect.top,
+          width: anchorRect.width,
+          height: anchorRect.height
+        },
+        capsuleInContainer: {
+          left: hostRect.left - stageRect.left,
+          top: hostRect.top - stageRect.top,
+          width: hostRect.width,
+          height: hostRect.height
+        },
+        popoverWidth: popWidth,
+        popoverHeight: popHeight,
+        container: {
+          width: stageRect.width,
+          height: stageRect.height
+        },
+        prefer,
+        isRtl: i18n.getDirection() === 'rtl',
+        margin: 8,
+        gap: 8
+      });
+      popover.style.left = `${pos.left}px`;
+      popover.style.top = `${pos.top}px`;
+      popover.style.bottom = 'auto';
+      popover.dataset.direction = pos.direction;
+    }
+    popover.style.visibility = '';
+  }
+
+  private syncResponsiveBars(): void {
+    const w = this.element.clientWidth;
+    const h = this.element.clientHeight;
+    if (w <= 0) return;
+
+    const nextStageTier = getStageBarTier(w);
+    const nextCapsuleTier = getCapsuleTier(w);
+    const tierChanged = this.stageTier !== nextStageTier;
+    this.stageTier = nextStageTier;
+
+    this.element.dataset.stageTier = nextStageTier;
+    this.element.dataset.capsuleTier = nextCapsuleTier;
+
+    if (h > 0) {
+      const pad = computeCanvasPadding(w, h);
+      this.element.style.setProperty('--tok-canvas-pad-top', `${pad.top}px`);
+      this.element.style.setProperty('--tok-canvas-pad-bottom', `${pad.bottom}px`);
+      this.element.style.setProperty('--tok-canvas-pad-inline', `${pad.horizontal}px`);
+    }
+
+    if (tierChanged) {
+      this.updateStageBar();
+      this.closeStageMenu();
+    }
+
+    if (this.zoomHud && this.zoomHud.dataset.dragged === 'true' && h > 0) {
+      const stageRect = this.element.getBoundingClientRect();
+      const barRect = this.zoomHud.getBoundingClientRect();
+      if (stageRect.width > 0 && stageRect.height > 0 && barRect.width > 0) {
+        const clamped = clampFloatingRect(
+          {
+            left: parseFloat(this.zoomHud.style.left) || (barRect.left - stageRect.left),
+            top: parseFloat(this.zoomHud.style.top) || (barRect.top - stageRect.top),
+            width: barRect.width,
+            height: barRect.height
+          },
+          { width: stageRect.width, height: stageRect.height },
+          8
+        );
+        this.zoomHud.style.left = `${clamped.left}px`;
+        this.zoomHud.style.top = `${clamped.top}px`;
+      }
+    }
+  }
+
   private renderContainer(): void {
     this.scroller.innerHTML = '';
     this.scroller.setAttribute('aria-label', t('canvasAria'));
@@ -554,23 +923,31 @@ export class SpreadCanvas {
     this.zoomBox.appendChild(this.innerContainer);
     this.scroller.appendChild(this.zoomBox);
 
-    // Floating Editing Capsule at top center of the stage
+    // 1. Floating Editing Capsule independently anchored at top-center of stage
     this.buildStageCapsule();
 
-    // Floating Stage Bar centered at bottom of the stage
+    // 2. Floating Stage Bar centered at bottom of the stage (draggable & responsive)
     this.zoomHud = el('div', 'tok-stage-bar', {
       role: 'toolbar',
       'aria-label': 'סרגל במה תחתון',
       'data-tour': 'stage-bar'
     });
 
+    const dragHandle = el('span', 'tok-stage-drag-handle', {
+      title: 'גרור להזזת הסרגל (לחיצה כפולה לאיפוס)',
+      'aria-label': 'גרור להזזת הסרגל'
+    });
+    dragHandle.appendChild(icon('grip', 12));
+    this.zoomHud.appendChild(dragHandle);
+    this.enableStageBarDrag(this.zoomHud, dragHandle);
+
     const prevPageBtn = iconButton('chevronRight', 'עמוד קודם', () => {
       if (this.activePageIndex > 0) this.scrollToPage(this.activePageIndex - 1);
-    }, { size: 13, className: 'tok-btn tok-btn-ghost tok-btn-xs' });
+    }, { size: 13, className: 'tok-btn tok-btn-ghost tok-btn-xs tok-stage-icon-btn' });
     this.zoomHud.appendChild(prevPageBtn);
 
     const pageWrap = el('div', 'tok-stage-page-nav');
-    pageWrap.appendChild(el('span', undefined, undefined, 'עמוד'));
+    pageWrap.appendChild(el('span', 'tok-stage-page-word', undefined, 'עמוד'));
     this.stagePageInput = el('input', 'tok-stage-page-input', {
       type: 'number',
       min: '1',
@@ -587,27 +964,26 @@ export class SpreadCanvas {
       }
     });
     pageWrap.appendChild(this.stagePageInput);
-    this.stageTotalEl = el('span', undefined, undefined, `מתוך ${this.pages.length}`);
+    this.stageTotalEl = el('span', 'tok-stage-page-total', undefined, `מתוך ${this.pages.length}`);
     pageWrap.appendChild(this.stageTotalEl);
     this.zoomHud.appendChild(pageWrap);
 
     const nextPageBtn = iconButton('chevronLeft', 'עמוד הבא', () => {
       if (this.activePageIndex + 1 < this.pages.length) this.scrollToPage(this.activePageIndex + 1);
-    }, { size: 13, className: 'tok-btn tok-btn-ghost tok-btn-xs' });
+    }, { size: 13, className: 'tok-btn tok-btn-ghost tok-btn-xs tok-stage-icon-btn' });
     this.zoomHud.appendChild(nextPageBtn);
 
     this.zoomHud.appendChild(el('span', 'tok-stage-sep', { 'aria-hidden': 'true' }));
 
     const zoomOut = iconButton('minus', 'הקטנת תצוגה (Ctrl+-)', () => this.applyUserZoom(this.zoomPercent - 10), {
-      size: 13,
-      attrs: { style: 'width:24px;height:24px;border-radius:50%;' }
+      size: 12,
+      className: 'tok-btn tok-btn-ghost tok-btn-xs tok-stage-round-btn'
     });
     this.zoomHud.appendChild(zoomOut);
 
-    this.zoomDisplayBtn = el('button', 'tok-btn tok-btn-ghost tok-btn-xs', {
+    this.zoomDisplayBtn = el('button', 'tok-btn tok-btn-ghost tok-btn-xs tok-stage-zoom-val', {
       type: 'button',
-      title: 'איפוס ל-100% (Ctrl+0)',
-      style: 'font-size:11px;font-weight:600;min-width:40px;padding:0 3px;height:24px;'
+      title: 'איפוס ל-100% (Ctrl+0)'
     }, `${this.zoomPercent}%`) as HTMLButtonElement;
     this.zoomDisplayBtn.addEventListener('click', () => {
       if (this.zoomPercent === 100) this.fitToWindow();
@@ -616,61 +992,255 @@ export class SpreadCanvas {
     this.zoomHud.appendChild(this.zoomDisplayBtn);
 
     const zoomIn = iconButton('plus', 'הגדלת תצוגה (Ctrl++)', () => this.applyUserZoom(this.zoomPercent + 10), {
-      size: 13,
-      attrs: { style: 'width:24px;height:24px;border-radius:50%;' }
+      size: 12,
+      className: 'tok-btn tok-btn-ghost tok-btn-xs tok-stage-round-btn'
     });
     this.zoomHud.appendChild(zoomIn);
 
-    const fitBtn = button('התאם לחלון', {
-      className: 'tok-btn tok-btn-ghost tok-btn-xs tok-guided-hide',
-      attrs: { title: 'התאמה מלאה לחלון', style: 'font-size:11px;padding:0 6px;height:24px;' },
-      onClick: () => this.fitToWindow()
+    const isHe = i18n.getLanguage() === 'he';
+    const fitBtn = el('button', 'tok-btn tok-btn-ghost tok-btn-xs tok-guided-hide tok-stage-fit-inline', {
+      type: 'button',
+      title: isHe ? 'התאמה מלאה לחלון' : 'Fit to window'
     });
+    fitBtn.appendChild(icon('fit', 12));
+    fitBtn.appendChild(el('span', 'tok-stage-fit-label', undefined, isHe ? 'התאם לחלון' : 'Fit'));
+    fitBtn.addEventListener('click', () => this.fitToWindow());
     this.zoomHud.appendChild(fitBtn);
 
     this.zoomHud.appendChild(el('span', 'tok-stage-sep tok-guided-hide', { 'aria-hidden': 'true' }));
 
-    const viewGroup = el('div', 'tok-seg tok-seg-compact tok-guided-hide', { role: 'group', 'aria-label': 'תצוגת עמודים' });
-    const views: { id: StageViewMode; label: string }[] = [
-      { id: 'page', label: 'עמוד' },
-      { id: 'spread', label: 'פריסה' },
-      { id: 'grid', label: 'רשת' },
-      { id: 'continuous', label: 'רציף' }
-    ];
+    // Full-width inline view mode segmented group (visible in 'full' tier >= 720px)
+    const inlineViewsWrap = el('div', 'tok-stage-views-inline tok-guided-hide');
+    const viewGroup = el('div', 'tok-seg tok-seg-compact', { role: 'group', 'aria-label': isHe ? 'תצוגת עמודים' : 'Page view' });
+    const viewOrder: StageViewMode[] = ['page', 'spread', 'grid', 'continuous'];
     this.stageViewBtns.clear();
-    for (const v of views) {
+    for (const viewId of viewOrder) {
+      const meta = this.getStageViewMeta(viewId);
       const vb = el('button', 'tok-seg-btn', {
         type: 'button',
-        'aria-pressed': String(this.stageViewMode === v.id)
-      }, v.label) as HTMLButtonElement;
-      vb.addEventListener('click', () => this.setStageViewMode(v.id));
-      this.stageViewBtns.set(v.id, vb);
+        'aria-pressed': String(this.stageViewMode === viewId)
+      }, meta.label) as HTMLButtonElement;
+      vb.addEventListener('click', () => this.setStageViewMode(viewId));
+      this.stageViewBtns.set(viewId, vb);
       viewGroup.appendChild(vb);
     }
-    this.zoomHud.appendChild(viewGroup);
+    inlineViewsWrap.appendChild(viewGroup);
+
+    if (this.callbacks.onToggleSplitBook) {
+      const splitBookBtn = el('button', 'tok-seg-btn tok-stage-split-btn', {
+        type: 'button',
+        'aria-pressed': String(this.splitBookActive),
+        title: i18n.getLanguage() === 'he' ? 'פיצול תצוגת ספר (שני מיקומים במקביל)' : 'Split Book View (two locations side by side)'
+      }, i18n.getLanguage() === 'he' ? 'פיצול ספר' : 'Split Book') as HTMLButtonElement;
+      splitBookBtn.addEventListener('click', () => this.callbacks.onToggleSplitBook?.());
+      this.splitBookBtn = splitBookBtn;
+      inlineViewsWrap.appendChild(splitBookBtn);
+    }
+    this.zoomHud.appendChild(inlineViewsWrap);
+
+    // Compact / Minimal popover trigger (visible when stage width < 720px)
+    const metaActive = this.getStageViewMeta(this.stageViewMode);
+    const trigger = el('button', 'tok-btn tok-btn-ghost tok-btn-xs tok-stage-view-trigger tok-guided-hide', {
+      type: 'button',
+      'aria-haspopup': 'true',
+      'aria-expanded': 'false'
+    }) as HTMLButtonElement;
+    const triggerIcon = el('span', 'tok-stage-trigger-icon');
+    triggerIcon.appendChild(icon(metaActive.icon, 13));
+    const triggerLabel = el('span', 'tok-stage-trigger-label', undefined, metaActive.label);
+    trigger.appendChild(triggerIcon);
+    trigger.appendChild(triggerLabel);
+    trigger.appendChild(icon('chevronUp', 11));
+    trigger.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.toggleStageMenu(trigger);
+    });
+    this.stageViewTriggerBtn = trigger;
+    this.stageViewTriggerIcon = triggerIcon;
+    this.stageViewTriggerLabel = triggerLabel;
+    this.syncStageViewTrigger();
+    this.zoomHud.appendChild(trigger);
 
     this.element.appendChild(this.zoomHud);
+  }
+
+  private toggleStageMenu(anchorBtn: HTMLButtonElement): void {
+    if (this.stageMenuPopover) {
+      this.closeStageMenu();
+      return;
+    }
+    this.closeCapsulePopover();
+
+    const isHe = i18n.getLanguage() === 'he';
+    const pop = el('div', 'tok-stage-menu-popover', {
+      role: 'menu',
+      'aria-label': isHe ? 'מצב תצוגת עמודים' : 'Page View Options'
+    });
+    const preventStealFocus = (node: HTMLElement) => {
+      node.addEventListener('mousedown', (e) => e.preventDefault());
+    };
+
+    pop.appendChild(el('div', 'tok-stage-menu-heading', undefined, isHe ? 'תצוגת עמודים' : 'Page View'));
+
+    this.stageViewMenuBtns.clear();
+    const viewOrder: StageViewMode[] = ['page', 'spread', 'grid', 'continuous'];
+    for (const viewId of viewOrder) {
+      const meta = this.getStageViewMeta(viewId);
+      const item = el('button', 'tok-capsule-pop-item tok-stage-menu-item', {
+        type: 'button',
+        role: 'menuitemradio',
+        'aria-pressed': String(this.stageViewMode === viewId)
+      }) as HTMLButtonElement;
+      item.appendChild(icon(meta.icon, 13));
+      item.appendChild(el('span', undefined, undefined, meta.label));
+      preventStealFocus(item);
+      item.addEventListener('click', () => {
+        this.setStageViewMode(viewId);
+        this.closeStageMenu();
+      });
+      this.stageViewMenuBtns.set(viewId, item);
+      pop.appendChild(item);
+    }
+
+    pop.appendChild(el('div', 'tok-stage-menu-divider'));
+
+    const fitMenuItem = el('button', 'tok-capsule-pop-item tok-stage-menu-item', {
+      type: 'button',
+      role: 'menuitem'
+    });
+    fitMenuItem.appendChild(icon('fit', 13));
+    fitMenuItem.appendChild(el('span', undefined, undefined, isHe ? 'התאם לחלון' : 'Fit to Window'));
+    preventStealFocus(fitMenuItem);
+    fitMenuItem.addEventListener('click', () => {
+      this.fitToWindow();
+      this.closeStageMenu();
+    });
+    pop.appendChild(fitMenuItem);
+
+    if (this.callbacks.onToggleSplitBook) {
+      const splitMenuItem = el('button', 'tok-capsule-pop-item tok-stage-menu-item', {
+        type: 'button',
+        role: 'menuitemcheckbox',
+        'aria-pressed': String(this.splitBookActive)
+      }) as HTMLButtonElement;
+      splitMenuItem.appendChild(icon('split', 13));
+      splitMenuItem.appendChild(el('span', undefined, undefined, isHe ? 'פיצול ספר' : 'Split Book'));
+      preventStealFocus(splitMenuItem);
+      splitMenuItem.addEventListener('click', () => {
+        this.callbacks.onToggleSplitBook?.();
+        this.closeStageMenu();
+      });
+      this.splitBookMenuBtn = splitMenuItem;
+      pop.appendChild(splitMenuItem);
+    }
+
+    this.stageMenuPopover = pop;
+    anchorBtn.setAttribute('aria-expanded', 'true');
+    this.positionPopoverRelativeToHost(pop, anchorBtn, this.zoomHud, 'up');
+  }
+
+  private enableStageBarDrag(bar: HTMLElement, handle: HTMLElement): void {
+    let dragging = false;
+    let startX = 0;
+    let startY = 0;
+    let origLeft = 0;
+    let origTop = 0;
+
+    const resetPos = () => {
+      delete bar.dataset.dragged;
+      bar.style.left = '';
+      bar.style.top = '';
+      bar.style.bottom = '';
+      bar.style.transform = '';
+    };
+
+    handle.addEventListener('dblclick', (e) => {
+      e.stopPropagation();
+      resetPos();
+    });
+
+    bar.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0) return;
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('.tok-stage-menu-popover')) return;
+      const onHandle = Boolean(target?.closest('.tok-stage-drag-handle'));
+      const onInteractive = Boolean(target?.closest('button, input, select, a'));
+      if (!onHandle && onInteractive) return;
+
+      const stageRect = this.element.getBoundingClientRect();
+      const barRect = bar.getBoundingClientRect();
+      if (stageRect.width === 0 || stageRect.height === 0) return;
+
+      dragging = true;
+      startX = e.clientX;
+      startY = e.clientY;
+      origLeft = barRect.left - stageRect.left;
+      origTop = barRect.top - stageRect.top;
+
+      bar.dataset.dragged = 'true';
+      bar.style.left = `${origLeft}px`;
+      bar.style.top = `${origTop}px`;
+      bar.style.bottom = 'auto';
+      bar.style.transform = 'none';
+      bar.classList.add('is-dragging');
+      bar.setPointerCapture?.(e.pointerId);
+      e.preventDefault();
+    });
+
+    bar.addEventListener('pointermove', (e) => {
+      if (!dragging) return;
+      const stageRect = this.element.getBoundingClientRect();
+      const barRect = bar.getBoundingClientRect();
+      const clamped = clampFloatingRect(
+        {
+          left: origLeft + (e.clientX - startX),
+          top: origTop + (e.clientY - startY),
+          width: barRect.width,
+          height: barRect.height
+        },
+        { width: stageRect.width, height: stageRect.height },
+        8
+      );
+      bar.style.left = `${clamped.left}px`;
+      bar.style.top = `${clamped.top}px`;
+    });
+
+    const stopDrag = (e: PointerEvent) => {
+      if (!dragging) return;
+      dragging = false;
+      bar.classList.remove('is-dragging');
+      bar.releasePointerCapture?.(e.pointerId);
+    };
+    bar.addEventListener('pointerup', stopDrag);
+    bar.addEventListener('pointercancel', stopDrag);
   }
 
   private buildStageCapsule(): void {
     this.capsuleEl = el('div', 'tok-stage-capsule', {
       role: 'toolbar',
-      'aria-label': 'כלים מהירים לעריכה'
+      'aria-label': t('capsuleToolbarLabel')
     });
 
     const preventStealFocus = (node: HTMLElement) => {
       node.addEventListener('mousedown', (e) => e.preventDefault());
     };
 
-    const closePopover = () => {
-      if (this.capsulePopover) {
-        this.capsulePopover.remove();
-        this.capsulePopover = null;
+    const addCapsuleBtn = (
+      iconName: IconName,
+      label: string,
+      onClick: (btn: HTMLElement) => void,
+      trailingIcon?: IconName
+    ) => {
+      const btn = el('button', 'tok-capsule-btn', {
+        type: 'button',
+        title: label,
+        'aria-label': label
+      });
+      btn.appendChild(icon(iconName, 13));
+      btn.appendChild(el('span', 'tok-capsule-btn-label', undefined, label));
+      if (trailingIcon) {
+        btn.appendChild(icon(trailingIcon, 10));
       }
-    };
-
-    const addCapsuleBtn = (label: string, onClick: (btn: HTMLElement) => void) => {
-      const btn = el('button', 'tok-capsule-btn', { type: 'button' }, label);
       preventStealFocus(btn);
       btn.addEventListener('click', (e) => {
         e.stopPropagation();
@@ -680,79 +1250,74 @@ export class SpreadCanvas {
       return btn;
     };
 
-    addCapsuleBtn('הערה', () => {
-      closePopover();
+    addCapsuleBtn('edit', t('capsuleNote'), () => {
+      this.closeCapsulePopover();
       this.callbacks.onInsertFootnote?.();
     });
 
-    addCapsuleBtn('תו', (btn) => {
+    addCapsuleBtn('typography', t('capsuleChar'), (btn) => {
       if (this.capsulePopover?.dataset.kind === 'char') {
-        closePopover();
+        this.closeCapsulePopover();
         return;
       }
-      closePopover();
+      this.closeCapsulePopover();
+      this.closeStageMenu();
       const pop = el('div', 'tok-capsule-popover', { 'data-kind': 'char' });
-      const chars: { ch: string; title: string }[] = [
-        { ch: '׳', title: 'גרש' },
-        { ch: '״', title: 'גרשיים' },
-        { ch: '־', title: 'מקף עליון' },
-        { ch: '–', title: 'קו מפריד' },
-        { ch: '׃', title: 'סוף פסוק' },
-        { ch: '…', title: 'שלוש נקודות' },
-        { ch: '\u00A0', title: 'רווח קשיח' }
+      const chars: { ch: string; label: string; title: string }[] = [
+        { ch: '׳', label: '׳', title: 'גרש' },
+        { ch: '״', label: '״', title: 'גרשיים' },
+        { ch: '־', label: '־', title: 'מקף עליון' },
+        { ch: '–', label: '–', title: 'קו מפריד' },
+        { ch: '׃', label: '׃', title: 'סוף פסוק' },
+        { ch: '…', label: '…', title: 'שלוש נקודות' },
+        { ch: '\u00A0', label: 'רווח', title: 'רווח קשיח' }
       ];
       for (const item of chars) {
-        const cb = el('button', 'tok-capsule-pop-btn', { type: 'button', title: item.title }, item.ch === '\u00A0' ? '⎵' : item.ch);
+        const cb = el('button', 'tok-capsule-pop-btn', { type: 'button', title: item.title }, item.label);
         preventStealFocus(cb);
         cb.addEventListener('click', () => {
           this.callbacks.onInsertChar?.(item.ch);
-          closePopover();
+          this.closeCapsulePopover();
         });
         pop.appendChild(cb);
       }
       this.capsulePopover = pop;
-      this.capsuleEl.appendChild(pop);
-      pop.style.insetInlineStart = `${btn.offsetLeft}px`;
+      this.positionPopoverRelativeToHost(pop, btn, this.capsuleEl, 'down');
     });
 
-    addCapsuleBtn('תמונה', () => {
-      closePopover();
+    const isHeCap = i18n.getLanguage() === 'he';
+    addCapsuleBtn('image', isHeCap ? 'תמונה' : 'Image', () => {
+      this.closeCapsulePopover();
       this.callbacks.onInsertOrnament?.();
     });
 
-    addCapsuleBtn('סגנון ▾', (btn) => {
+    addCapsuleBtn('list', isHeCap ? 'סגנון' : 'Style', (btn) => {
       if (this.capsulePopover?.dataset.kind === 'style') {
-        closePopover();
+        this.closeCapsulePopover();
         return;
       }
-      closePopover();
+      this.closeCapsulePopover();
+      this.closeStageMenu();
       const pop = el('div', 'tok-capsule-popover tok-capsule-popover-col', { 'data-kind': 'style' });
       const styles: { id: string; label: string }[] = [
-        { id: 'body', label: 'גוף טקסט' },
-        { id: 'heading-1', label: 'כותרת ראשית' },
-        { id: 'heading-2', label: 'כותרת משנה' },
-        { id: 'quote', label: 'ציטוט' },
-        { id: 'footnote', label: 'הערה' }
+        { id: 'body', label: isHeCap ? 'גוף טקסט' : 'Body Text' },
+        { id: 'heading-1', label: isHeCap ? 'כותרת ראשית' : 'Heading 1' },
+        { id: 'heading-2', label: isHeCap ? 'כותרת משנה' : 'Heading 2' },
+        { id: 'quote', label: isHeCap ? 'ציטוט' : 'Quote' },
+        { id: 'footnote', label: isHeCap ? 'הערה' : 'Footnote' }
       ];
       for (const st of styles) {
         const sb = el('button', 'tok-capsule-pop-item', { type: 'button' }, st.label);
         preventStealFocus(sb);
         sb.addEventListener('click', () => {
           this.callbacks.onSetParagraphStyle?.(st.id);
-          closePopover();
+          this.closeCapsulePopover();
         });
         pop.appendChild(sb);
       }
       this.capsulePopover = pop;
-      this.capsuleEl.appendChild(pop);
-      pop.style.insetInlineStart = `${btn.offsetLeft}px`;
-    });
-
-    document.addEventListener('pointerdown', (e) => {
-      if (this.capsulePopover && !this.capsuleEl.contains(e.target as Node)) {
-        closePopover();
-      }
-    });
+      this.positionPopoverRelativeToHost(pop, btn, this.capsuleEl, 'down');
+    }, 'chevronDown');
 
     this.element.appendChild(this.capsuleEl);
   }
@@ -982,8 +1547,18 @@ export class SpreadCanvas {
       }
     }
 
-    // 2. Page body: rendered document content or clean interactive editable text frame.
-    if (page.htmlContent && page.htmlContent.trim().length > 0) {
+    // 2. Page body: Canvas2D tile renderer (when rendererMode === 'canvas') or DOM layout.
+    if (this.rendererMode === 'canvas' && page.layoutBox) {
+      sheet.style.padding = '0';
+      sheet.classList.add('tok-page-engine-layout', 'tok-page-canvas-mode');
+      const box = page.layoutBox as PageLayoutBox;
+      const renderer = new CanvasPageRenderer(box.dimensions.width, box.dimensions.height);
+      const [surfaceCanvas, overlayCanvas] = renderer.getElements();
+      sheet.appendChild(surfaceCanvas);
+      sheet.appendChild(overlayCanvas);
+      renderer.renderPage(box);
+      this.canvasRenderers.set(page.pageIndex, renderer);
+    } else if (page.htmlContent && page.htmlContent.trim().length > 0) {
       const isEngineLayout = page.htmlContent.includes('tok-page-layout-rust');
       if (isEngineLayout) {
         sheet.style.padding = '0';
@@ -1002,6 +1577,27 @@ export class SpreadCanvas {
         void document.fonts?.ready.then(() => fitJustifiedLines(content));
       }
 
+      // Bind interactive clicks on placed images and tables
+      content.querySelectorAll<HTMLElement>('.tok-placed-image').forEach((imgEl) => {
+        imgEl.style.pointerEvents = 'auto';
+        imgEl.style.cursor = 'pointer';
+        imgEl.addEventListener('click', (e) => {
+          e.stopPropagation();
+          this.callbacks.onSelectionModeChange('image-frame');
+          this.callbacks.onSelectImage?.({
+            assetPath: imgEl.dataset.assetPath || '',
+            dpi: Number(imgEl.dataset.dpi || 0)
+          });
+        });
+      });
+      content.querySelectorAll<HTMLElement>('.tok-table-row').forEach((rowEl) => {
+        rowEl.style.cursor = 'pointer';
+        rowEl.addEventListener('click', (e) => {
+          e.stopPropagation();
+          this.callbacks.onSelectTable?.(rowEl.dataset.paraId);
+        });
+      });
+
       // Bind interactive clicks on all frames inside the rendered multi-flow content
       const frames = content.querySelectorAll<HTMLElement>('.tok-interactive-frame');
       frames.forEach((fr, idx) => {
@@ -1011,6 +1607,44 @@ export class SpreadCanvas {
         fr.dataset.frameId = frameId;
         fr.dataset.layerId = this.flowToLayerId(flowId);
         this.ensureFrameRect(fr, frameId, flowId);
+
+        const attachOversetBadge = () => {
+          if (fr.querySelector('.tok-overset-badge')) return;
+          const textBox = fr.querySelector<HTMLElement>('.tok-frame-text') || fr;
+          const domOverset = textBox.scrollHeight > textBox.clientHeight + 2;
+          const engineOverset = fr.dataset.overset === 'true';
+          if (!engineOverset && !domOverset) return;
+
+          const linesCount = Number(fr.dataset.oversetLines || 0);
+          const charsCount = Number(fr.dataset.oversetChars || 0);
+          const oversetParaId = fr.dataset.oversetParaId;
+          const isHe = i18n.getLanguage() === 'he';
+          const detail = linesCount > 0
+            ? (isHe ? `${linesCount} שורות (${charsCount} תווים)` : `${linesCount} lines (${charsCount} chars)`)
+            : (isHe ? 'חריגת גובה' : 'content overflow');
+          const tooltip = isHe
+            ? `טקסט חורג מהמסגרת: ${detail} — לחץ לקפיצה לטקסט החורג`
+            : `Overset text: ${detail} — click to jump to overflowing text`;
+
+          const badge = document.createElement('button');
+          badge.type = 'button';
+          badge.className = 'tok-overset-badge';
+          badge.textContent = '+';
+          badge.title = tooltip;
+          badge.setAttribute('aria-label', tooltip);
+          badge.style.cssText = 'position:absolute;bottom:4px;inset-inline-end:4px;width:18px;height:18px;border-radius:3px;background:#DC2626;color:#FFFFFF;border:1px solid #FFFFFF;font-weight:700;font-size:13px;line-height:1;display:inline-flex;align-items:center;justify-content:center;cursor:pointer;z-index:25;box-shadow:0 1px 3px rgba(0,0,0,0.35);padding:0;';
+          badge.addEventListener('click', (ev) => {
+            ev.stopPropagation();
+            this.callbacks.onSelectFrameFlow?.(flowId, oversetParaId);
+            this.callbacks.onFrameDoubleClick?.(flowId, oversetParaId, fr);
+          });
+          fr.appendChild(badge);
+        };
+        if (fr.dataset.overset === 'true') {
+          attachOversetBadge();
+        } else {
+          requestAnimationFrame(attachOversetBadge);
+        }
 
         fr.addEventListener('dblclick', (e) => {
           e.stopPropagation();
@@ -1282,62 +1916,77 @@ export class SpreadCanvas {
       const z = this.zoomPercent / 100;
       const sheetRect = sheet.getBoundingClientRect();
       const frameRect = frame.getBoundingClientRect();
+      const pxToPt = this.getSheetPxToPt(sheet, sheetRect, z);
 
-      const initLeft = (frameRect.left - sheetRect.left) / z;
-      const initTop = (frameRect.top - sheetRect.top) / z;
-      const width = frameRect.width / z;
-      const height = frameRect.height / z;
+      const initLeftPt = (frameRect.left - sheetRect.left) / z * pxToPt;
+      const initTopPt = (frameRect.top - sheetRect.top) / z * pxToPt;
+      const widthPt = frameRect.width / z * pxToPt;
+      const heightPt = frameRect.height / z * pxToPt;
 
       frame.style.position = 'absolute';
-      frame.style.left = `${initLeft.toFixed(1)}pt`;
-      frame.style.top = `${initTop.toFixed(1)}pt`;
-      frame.style.width = `${width.toFixed(1)}pt`;
-      frame.style.height = `${height.toFixed(1)}pt`;
+      frame.style.left = `${initLeftPt.toFixed(1)}pt`;
+      frame.style.top = `${initTopPt.toFixed(1)}pt`;
+      frame.style.width = `${widthPt.toFixed(1)}pt`;
+      frame.style.height = `${heightPt.toFixed(1)}pt`;
       frame.style.margin = '0';
       frame.style.zIndex = '15';
 
       const startX = e.clientX;
       const startY = e.clientY;
+      let lastFrameData: TextFrameData | null = null;
+
+      const buildFrameData = (leftPt: number, topPt: number): TextFrameData => {
+        const round1 = (v: number) => Math.round(v * 10) / 10;
+        const override = this.frameOverrides[frameId];
+        return {
+          id: frameId,
+          xMm: round1(leftPt * PT_TO_MM),
+          yMm: round1(topPt * PT_TO_MM),
+          widthMm: round1(widthPt * PT_TO_MM),
+          heightMm: round1(heightPt * PT_TO_MM),
+          rotationDeg: override?.rotationDeg ?? 0,
+          flowId: (frame.dataset.flowId || 'gemara') as TextFrameData['flowId'],
+          columns: override?.columns ?? 1,
+          columnGapMm: override?.columnGapMm ?? 0,
+          insetTopMm: override?.insetTopMm ?? 3,
+          insetBottomMm: override?.insetBottomMm ?? 3,
+          insetRightMm: override?.insetRightMm ?? 4,
+          insetLeftMm: override?.insetLeftMm ?? 4,
+          verticalAlign: (frame.dataset.verticalAlign as TextFrameData['verticalAlign']) || 'top',
+          nextFrameId: override?.nextFrameId,
+          text: '',
+          isLocked: false
+        };
+      };
 
       const onPointerMove = (ev: PointerEvent) => {
-        const dx = (ev.clientX - startX) / z;
-        const dy = (ev.clientY - startY) / z;
-        const curLeft = Math.max(0, initLeft + dx);
-        const curTop = Math.max(0, initTop + dy);
+        const dxPt = (ev.clientX - startX) / z * pxToPt;
+        const dyPt = (ev.clientY - startY) / z * pxToPt;
+        const curLeftPt = Math.max(0, initLeftPt + dxPt);
+        const curTopPt = Math.max(0, initTopPt + dyPt);
 
-        frame.style.left = `${curLeft.toFixed(1)}pt`;
-        frame.style.top = `${curTop.toFixed(1)}pt`;
+        frame.style.left = `${curLeftPt.toFixed(1)}pt`;
+        frame.style.top = `${curTopPt.toFixed(1)}pt`;
 
         const rect = this.ensureFrameRect(frame, frameId, frame.dataset.flowId || 'gemara');
-        rect.x = Math.round(curLeft);
-        rect.y = Math.round(curTop);
+        rect.x = Math.round(curLeftPt);
+        rect.y = Math.round(curTopPt);
         this.frameRects.set(frameId, rect);
         this.syncFrameElementRect(frame, rect);
 
-        this.callbacks.onSelectionModeChange('text-frame', {
-          id: frameId,
-          xMm: rect.x,
-          yMm: rect.y,
-          widthMm: rect.w,
-          heightMm: rect.h,
-          rotationDeg: 0,
-          flowId: (frame.dataset.flowId || 'gemara') as any,
-          columns: 1,
-          columnGapMm: 0,
-          insetTopMm: 3,
-          insetBottomMm: 3,
-          insetRightMm: 4,
-          insetLeftMm: 4,
-          verticalAlign: (frame.dataset.verticalAlign as any) || 'top',
-          text: '',
-          isLocked: false
-        });
+        lastFrameData = buildFrameData(curLeftPt, curTopPt);
+        this.callbacks.onSelectionModeChange('text-frame', lastFrameData);
+        this.callbacks.onFrameGeometryChange?.(lastFrameData, false);
       };
 
       const onPointerUp = () => {
         window.removeEventListener('pointermove', onPointerMove);
         window.removeEventListener('pointerup', onPointerUp);
         frame.style.zIndex = '';
+        if (lastFrameData) {
+          this.frameOverrides[frameId] = { ...this.frameOverrides[frameId], ...lastFrameData };
+          this.callbacks.onFrameGeometryChange?.(lastFrameData, true);
+        }
       };
 
       window.addEventListener('pointermove', onPointerMove);
@@ -1358,91 +2007,102 @@ export class SpreadCanvas {
       const z = this.zoomPercent / 100;
       const sheetRect = sheet.getBoundingClientRect();
       const frameRect = frame.getBoundingClientRect();
+      const pxToPt = this.getSheetPxToPt(sheet, sheetRect, z);
 
-      const initLeft = (frameRect.left - sheetRect.left) / z;
-      const initTop = (frameRect.top - sheetRect.top) / z;
-      const initW = frameRect.width / z;
-      const initH = frameRect.height / z;
+      const initLeftPt = (frameRect.left - sheetRect.left) / z * pxToPt;
+      const initTopPt = (frameRect.top - sheetRect.top) / z * pxToPt;
+      const initWPt = frameRect.width / z * pxToPt;
+      const initHPt = frameRect.height / z * pxToPt;
 
       frame.style.position = 'absolute';
-      frame.style.left = `${initLeft.toFixed(1)}pt`;
-      frame.style.top = `${initTop.toFixed(1)}pt`;
-      frame.style.width = `${initW.toFixed(1)}pt`;
-      frame.style.height = `${initH.toFixed(1)}pt`;
+      frame.style.left = `${initLeftPt.toFixed(1)}pt`;
+      frame.style.top = `${initTopPt.toFixed(1)}pt`;
+      frame.style.width = `${initWPt.toFixed(1)}pt`;
+      frame.style.height = `${initHPt.toFixed(1)}pt`;
       frame.style.margin = '0';
       frame.style.zIndex = '15';
 
       const startX = e.clientX;
       const startY = e.clientY;
+      let lastFrameData: TextFrameData | null = null;
 
       const onPointerMove = (ev: PointerEvent) => {
-        const dx = (ev.clientX - startX) / z;
-        const dy = (ev.clientY - startY) / z;
+        const dxPt = (ev.clientX - startX) / z * pxToPt;
+        const dyPt = (ev.clientY - startY) / z * pxToPt;
 
-        let curLeft = initLeft;
-        let curTop = initTop;
-        let curW = initW;
-        let curH = initH;
+        let curLeftPt = initLeftPt;
+        let curTopPt = initTopPt;
+        let curWPt = initWPt;
+        let curHPt = initHPt;
 
         if (h === 'right') {
-          curW = Math.max(30, initW + dx);
+          curWPt = Math.max(30, initWPt + dxPt);
         } else {
-          const potentialW = initW - dx;
+          const potentialW = initWPt - dxPt;
           if (potentialW >= 30) {
-            curW = potentialW;
-            curLeft = initLeft + dx;
+            curWPt = potentialW;
+            curLeftPt = initLeftPt + dxPt;
           }
         }
 
         if (v === 'bottom') {
-          curH = Math.max(25, initH + dy);
+          curHPt = Math.max(25, initHPt + dyPt);
         } else {
-          const potentialH = initH - dy;
+          const potentialH = initHPt - dyPt;
           if (potentialH >= 25) {
-            curH = potentialH;
-            curTop = initTop + dy;
+            curHPt = potentialH;
+            curTopPt = initTopPt + dyPt;
           }
         }
 
-        frame.style.left = `${curLeft.toFixed(1)}pt`;
-        frame.style.top = `${curTop.toFixed(1)}pt`;
-        frame.style.width = `${curW.toFixed(1)}pt`;
-        frame.style.height = `${curH.toFixed(1)}pt`;
+        frame.style.left = `${curLeftPt.toFixed(1)}pt`;
+        frame.style.top = `${curTopPt.toFixed(1)}pt`;
+        frame.style.width = `${curWPt.toFixed(1)}pt`;
+        frame.style.height = `${curHPt.toFixed(1)}pt`;
 
         const rect = this.ensureFrameRect(frame, frameId, frame.dataset.flowId || 'gemara');
-        rect.x = Math.round(curLeft);
-        rect.y = Math.round(curTop);
-        rect.w = Math.round(curW);
-        rect.h = Math.round(curH);
+        rect.x = Math.round(curLeftPt);
+        rect.y = Math.round(curTopPt);
+        rect.w = Math.round(curWPt);
+        rect.h = Math.round(curHPt);
         rect.width = rect.w;
         rect.height = rect.h;
         this.frameRects.set(frameId, rect);
         this.syncFrameElementRect(frame, rect);
 
-        this.callbacks.onSelectionModeChange('text-frame', {
+        const round1 = (val: number) => Math.round(val * 10) / 10;
+        const override = this.frameOverrides[frameId];
+        lastFrameData = {
           id: frameId,
-          xMm: rect.x,
-          yMm: rect.y,
-          widthMm: rect.w,
-          heightMm: rect.h,
-          rotationDeg: 0,
-          flowId: (frame.dataset.flowId || 'gemara') as any,
-          columns: 1,
-          columnGapMm: 0,
-          insetTopMm: 3,
-          insetBottomMm: 3,
-          insetRightMm: 4,
-          insetLeftMm: 4,
-          verticalAlign: (frame.dataset.verticalAlign as any) || 'top',
+          xMm: round1(curLeftPt * PT_TO_MM),
+          yMm: round1(curTopPt * PT_TO_MM),
+          widthMm: round1(curWPt * PT_TO_MM),
+          heightMm: round1(curHPt * PT_TO_MM),
+          rotationDeg: override?.rotationDeg ?? 0,
+          flowId: (frame.dataset.flowId || 'gemara') as TextFrameData['flowId'],
+          columns: override?.columns ?? 1,
+          columnGapMm: override?.columnGapMm ?? 0,
+          insetTopMm: override?.insetTopMm ?? 3,
+          insetBottomMm: override?.insetBottomMm ?? 3,
+          insetRightMm: override?.insetRightMm ?? 4,
+          insetLeftMm: override?.insetLeftMm ?? 4,
+          verticalAlign: (frame.dataset.verticalAlign as TextFrameData['verticalAlign']) || 'top',
+          nextFrameId: override?.nextFrameId,
           text: '',
           isLocked: false
-        });
+        };
+        this.callbacks.onSelectionModeChange('text-frame', lastFrameData);
+        this.callbacks.onFrameGeometryChange?.(lastFrameData, false);
       };
 
       const onPointerUp = () => {
         window.removeEventListener('pointermove', onPointerMove);
         window.removeEventListener('pointerup', onPointerUp);
         frame.style.zIndex = '';
+        if (lastFrameData) {
+          this.frameOverrides[frameId] = { ...this.frameOverrides[frameId], ...lastFrameData };
+          this.callbacks.onFrameGeometryChange?.(lastFrameData, true);
+        }
       };
 
       window.addEventListener('pointermove', onPointerMove);
@@ -1595,27 +2255,48 @@ export class SpreadCanvas {
     const rect = { ...this.ensureFrameRect(frame, frameId, flowId) };
 
     if (typeof geometry.xMm === 'number') {
-      rect.x = geometry.xMm;
-      frame.style.left = `${geometry.xMm}pt`;
+      const xPt = geometry.xMm * MM_TO_PT;
+      rect.x = Math.round(xPt);
+      frame.style.left = `${xPt.toFixed(1)}pt`;
     }
     if (typeof geometry.yMm === 'number') {
-      rect.y = geometry.yMm;
-      frame.style.top = `${geometry.yMm}pt`;
+      const yPt = geometry.yMm * MM_TO_PT;
+      rect.y = Math.round(yPt);
+      frame.style.top = `${yPt.toFixed(1)}pt`;
     }
     if (typeof geometry.widthMm === 'number') {
-      rect.w = geometry.widthMm;
-      rect.width = geometry.widthMm;
-      frame.style.width = `${geometry.widthMm}pt`;
+      const wPt = geometry.widthMm * MM_TO_PT;
+      rect.w = Math.round(wPt);
+      rect.width = rect.w;
+      frame.style.width = `${wPt.toFixed(1)}pt`;
     }
     if (typeof geometry.heightMm === 'number') {
-      rect.h = geometry.heightMm;
-      rect.height = geometry.heightMm;
-      frame.style.height = `${geometry.heightMm}pt`;
+      const hPt = geometry.heightMm * MM_TO_PT;
+      rect.h = Math.round(hPt);
+      rect.height = rect.h;
+      frame.style.height = `${hPt.toFixed(1)}pt`;
+    }
+    if (typeof geometry.rotationDeg === 'number') {
+      frame.style.transform = geometry.rotationDeg ? `rotate(${geometry.rotationDeg}deg)` : '';
     }
     this.frameRects.set(frameId, rect);
     this.syncFrameElementRect(frame, rect);
 
     const textEl = frame.querySelector<HTMLElement>('.tok-frame-text') || frame;
+    if (typeof geometry.columns === 'number' && geometry.columns >= 1) {
+      textEl.style.columnCount = String(geometry.columns);
+    }
+    if (typeof geometry.columnGapMm === 'number' && geometry.columnGapMm >= 0) {
+      textEl.style.columnGap = `${geometry.columnGapMm}mm`;
+    }
+    if (geometry.isLShaped && geometry.polygonVertices && geometry.polygonVertices.length >= 3) {
+      const polyPoints = geometry.polygonVertices
+        .map((v) => `${(v.xMm * MM_TO_PT).toFixed(1)}pt ${(v.yMm * MM_TO_PT).toFixed(1)}pt`)
+        .join(', ');
+      frame.style.clipPath = `polygon(${polyPoints})`;
+    } else if (geometry.isLShaped === false) {
+      frame.style.clipPath = '';
+    }
     if (typeof geometry.insetTopMm === 'number') textEl.style.paddingTop = `${geometry.insetTopMm}mm`;
     if (typeof geometry.insetBottomMm === 'number') textEl.style.paddingBottom = `${geometry.insetBottomMm}mm`;
     if (typeof geometry.insetRightMm === 'number') textEl.style.paddingRight = `${geometry.insetRightMm}mm`;
@@ -1824,7 +2505,6 @@ export class SpreadCanvas {
         if (page === null || page === this.lastReportedPage) return;
         this.lastReportedPage = page;
         this.activePageIndex = page;
-        this.virtualizer.updateActiveWindow(page);
         this.syncActiveVirtualWindow();
         this.callbacks.onPageChange(page);
       });

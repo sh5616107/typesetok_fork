@@ -4,6 +4,7 @@ import {
   TextFrameData,
   TypographySettings,
   FootnoteApparatusConfigData,
+  FootnoteNumberingStyle,
   GrepRuleData,
   MultiFlowAnchorLink,
   PageNumberingSettings,
@@ -18,8 +19,13 @@ import { IconName } from '../icons';
 import { t, tf, i18n } from '../i18n';
 import { el, icon, button, iconButton, switchRow, segmented, selectField } from '../ui';
 import { DOCUMENT_FONTS, DEFAULT_DOCUMENT_FONT, FONT_WEIGHT_BOLD, FONT_WEIGHT_REGULAR, getAvailableFonts, onFontsChanged } from '../fonts';
-import { UpdatesBellButton } from '../updates/UpdatesBellButton';
-import { BOOK_KINDS } from './NewBookWizardModal';
+import {
+  TORAH_BINDINGS,
+  TORAH_BINDING_ORDER,
+  resolveRecentBookCover,
+  resizeCoverImageFile,
+  type TorahBindingChoice
+} from '../utils/torahCover';
 
 /**
  * Parses a scrubber field such as "11.5 pt", "-3 מ"מ" or "12,5". Returns null when no
@@ -62,7 +68,12 @@ export interface InspectorCallbacks {
   onFootnoteApparatusesChange?: (apparatuses: FootnoteApparatusConfigData[]) => void;
   onMultiFlowAnchorsChange?: (anchors: MultiFlowAnchorLink[]) => void;
   onOpenSacredPages?: () => void;
+  onOpenTorahIndex?: () => void;
   onOpenOrnamentsPicker?: () => void;
+  onOpenImageProperties?: () => void;
+  onOpenTableEditor?: () => void;
+  onImageInlineChange?: (patch: { wrapMode?: string; marginMm?: number; borderWidthPt?: number }) => void;
+  onTableInlineChange?: (patch: { borderStyle?: string; cellPaddingPt?: number }) => void;
   onInsertSectionDivider?: (dividerText: string, label: string) => void;
   onApplyTemplate?: (templateId: string) => void;
   onPreviewTemplate?: (templateId: string | null) => void;
@@ -84,11 +95,17 @@ export class ContextualInspector {
   private panelMode: InspectorPanelMode = 'steps';
   private completedWizardSteps: Set<number> = new Set();
   private activeTemplateId = 'prose';
+  private renderedStructureSig = '';
   private hoverPreviewTimer: ReturnType<typeof setTimeout> | null = null;
+  private activeScrubbers = 0;
+  private pendingExternalRender = false;
+  private lastMultiFlowSig = '';
   private grepRules: GrepRuleData[] = getBuiltinGrepRules();
   private footnoteApparatuses: FootnoteApparatusConfigData[] = [];
   private multiFlowAnchors: MultiFlowAnchorLink[] = [];
   private flowParagraphSummaries: Record<string, Array<{ id: string; preview: string }>> = {};
+  private selectedImageInfo: { assetPath: string; dpi: number; wrapMode: string; marginMm: number; borderWidthPt: number } | null = null;
+  private selectedTableInfo: { paraId?: string; borderStyle: string; cellPaddingPt: number } | null = null;
 
   private documentSettings: DocumentSettings = {
     title: 'מסמך ללא שם',
@@ -167,7 +184,53 @@ export class ContextualInspector {
       this.render();
     });
 
-    onFontsChanged(() => this.render());
+    this.element.addEventListener('focusout', () => {
+      if (this.pendingExternalRender && this.activeScrubbers === 0) {
+        queueMicrotask(() => {
+          if (this.pendingExternalRender && this.activeScrubbers === 0 && !this.element.contains(document.activeElement)) {
+            this.pendingExternalRender = false;
+            this.render();
+          }
+        });
+      }
+    });
+
+    onFontsChanged(() => {
+      if (this.panelMode === 'settings' && this.activeTab === 'typography' && !this.isCollapsed) {
+        this.renderFromExternalUpdate();
+      }
+    });
+    this.render();
+  }
+
+  private renderFromExternalUpdate(): void {
+    const hasActiveFocus = typeof document !== 'undefined' && this.element.contains(document.activeElement);
+    if (this.activeScrubbers > 0 || hasActiveFocus) {
+      this.pendingExternalRender = true;
+      return;
+    }
+    this.pendingExternalRender = false;
+    this.render();
+  }
+
+  public resetForClosedDocument(): void {
+    if (this.hoverPreviewTimer) {
+      clearTimeout(this.hoverPreviewTimer);
+      this.hoverPreviewTimer = null;
+    }
+    this.activeScrubbers = 0;
+    this.pendingExternalRender = false;
+    this.mode = 'zero';
+    this.activeTemplateId = 'prose';
+    this.preflightReport = null;
+    this.flowParagraphSummaries = {};
+    this.multiFlowAnchors = [];
+    this.lastMultiFlowSig = '';
+    this.lastModeSig = '';
+    this.documentSettings.title = 'מסמך ללא שם';
+    this.documentSettings.coverImage = undefined;
+    this.documentSettings.coverSubtitle = undefined;
+    this.documentSettings.coverBinding = 'auto';
     this.render();
   }
 
@@ -197,14 +260,33 @@ export class ContextualInspector {
   public setMode(mode: SelectionMode, frameData?: Partial<TextFrameData>, typoData?: Partial<TypographySettings>): void {
     this.mode = mode;
     if (frameData) Object.assign(this.selectedFrame, frameData);
-    if (typoData) Object.assign(this.typographySettings, typoData);
-    // Selection changes fire this very often (every caret move in the story editor).
-    // Rebuilding the whole panel when nothing changed made the panel flicker/black out
-    // and could trap the app in a render loop, so skip identical states.
+    if (typoData) {
+      const { justification: incomingJust, ...restTypo } = typoData;
+      Object.assign(this.typographySettings, restTypo);
+      if (incomingJust) {
+        const prevLetters = this.typographySettings.justification?.tier2OheltaremLetters;
+        this.typographySettings.justification = {
+          ...this.typographySettings.justification,
+          ...incomingJust,
+          tier2OheltaremLetters: Array.isArray(incomingJust.tier2OheltaremLetters)
+            ? [...incomingJust.tier2OheltaremLetters]
+            : Array.isArray(prevLetters)
+              ? [...prevLetters]
+              : ['א', 'ה', 'ל', 'ת', 'ר', 'ם']
+        };
+      }
+    }
+    // Selection changes fire very often (every caret move in the story editor).
+    // Rebuilding the whole panel when nothing changed or while interacting can freeze or drop focus.
     const sig = JSON.stringify([mode, this.selectedFrame, this.typographySettings]);
     if (sig === this.lastModeSig) return;
-    this.render();
+    const structSig = JSON.stringify([this.panelMode, this.activeTab, this.mode, this.isCollapsed, this.wizardStep]);
+    if (structSig === this.renderedStructureSig && this.patchVisibleFieldValues()) {
+      this.lastModeSig = sig;
+      return;
+    }
     this.lastModeSig = sig;
+    this.renderFromExternalUpdate();
   }
 
   public getMode(): SelectionMode {
@@ -228,7 +310,15 @@ export class ContextualInspector {
       };
     }
     if (this.mode === 'zero' || this.mode === 'text-edit') {
-      this.render();
+      const hasCoverUpdate =
+        settings.coverImage !== undefined ||
+        settings.coverBinding !== undefined ||
+        settings.coverSubtitle !== undefined;
+      const structSig = JSON.stringify([this.panelMode, this.activeTab, this.mode, this.isCollapsed, this.wizardStep]);
+      if (!hasCoverUpdate && structSig === this.renderedStructureSig && this.patchVisibleFieldValues()) {
+        return;
+      }
+      this.renderFromExternalUpdate();
     }
   }
 
@@ -246,34 +336,43 @@ export class ContextualInspector {
     }
     this.flowParagraphSummaries = summaries;
     this.multiFlowAnchors = [...(anchors || [])];
-    if (this.mode === 'zero' || this.activeTab === 'advanced') {
-      this.render();
+    if (this.panelMode === 'settings' && this.activeTab === 'advanced' && !this.isCollapsed) {
+      const sig = JSON.stringify([summaries, this.multiFlowAnchors]);
+      if (sig !== this.lastMultiFlowSig) {
+        this.lastMultiFlowSig = sig;
+        this.renderFromExternalUpdate();
+      }
     }
   }
 
   public getTypographySettings(): TypographySettings {
+    const letters = this.typographySettings.justification?.tier2OheltaremLetters;
     return {
       ...this.typographySettings,
       justification: {
         ...this.typographySettings.justification,
-        tier2OheltaremLetters: [...this.typographySettings.justification.tier2OheltaremLetters]
+        tier2OheltaremLetters: Array.isArray(letters) ? [...letters] : ['א', 'ה', 'ל', 'ת', 'ר', 'ם']
       }
     };
   }
 
   public setTypographySettings(typo: Partial<TypographySettings>): void {
-    Object.assign(this.typographySettings, typo);
-    if (typo.justification) {
+    const { justification: incomingJust, ...rest } = typo;
+    Object.assign(this.typographySettings, rest);
+    if (incomingJust) {
+      const prevLetters = this.typographySettings.justification?.tier2OheltaremLetters;
       this.typographySettings.justification = {
         ...this.typographySettings.justification,
-        ...typo.justification,
-        tier2OheltaremLetters: typo.justification.tier2OheltaremLetters
-          ? [...typo.justification.tier2OheltaremLetters]
-          : [...this.typographySettings.justification.tier2OheltaremLetters]
+        ...incomingJust,
+        tier2OheltaremLetters: Array.isArray(incomingJust.tier2OheltaremLetters)
+          ? [...incomingJust.tier2OheltaremLetters]
+          : Array.isArray(prevLetters)
+            ? [...prevLetters]
+            : ['א', 'ה', 'ל', 'ת', 'ר', 'ם']
       };
     }
     if (this.mode === 'text-edit') {
-      this.render();
+      this.renderFromExternalUpdate();
     }
   }
 
@@ -295,6 +394,30 @@ export class ContextualInspector {
           : report.overall_status === 'Warning'
           ? 'warning'
           : 'clean';
+    }
+  }
+
+  public getSelectedFrameId(): string {
+    return this.selectedFrame.id;
+  }
+
+  public setSelectedImage(info: { assetPath: string; dpi: number } | null): void {
+    this.selectedImageInfo = info ? { ...info, wrapMode: 'block', marginMm: 3, borderWidthPt: 0 } : null;
+    if (info) this.selectedTableInfo = null;
+    this.render();
+  }
+
+  public setSelectedTable(info: { paraId?: string } | null): void {
+    this.selectedTableInfo = info ? { ...info, borderStyle: 'all', cellPaddingPt: 4 } : null;
+    if (info) this.selectedImageInfo = null;
+    this.render();
+  }
+
+  public setActiveTemplate(templateId: string): void {
+    if (!templateId || this.activeTemplateId === templateId) return;
+    this.activeTemplateId = templateId;
+    if (this.panelMode === 'steps') {
+      this.render();
     }
   }
 
@@ -348,8 +471,33 @@ export class ContextualInspector {
 
   private lastModeSig = '';
 
+  private patchVisibleFieldValues(): boolean {
+    const body = this.element.querySelector<HTMLElement>('.tok-inspector-body');
+    if (!body) return false;
+    const setScrubber = (key: string, val: number, unit: string) => {
+      const inp = body.querySelector<HTMLInputElement>(`[data-focus-key="${key}"]`);
+      if (inp && document.activeElement !== inp) {
+        inp.value = formatScrubberValue(val, unit);
+      }
+    };
+    setScrubber('margin-top', this.documentSettings.marginTopMm, 'מ"מ');
+    setScrubber('margin-bottom', this.documentSettings.marginBottomMm, 'מ"מ');
+    setScrubber('margin-inside', this.documentSettings.marginInsideMm, 'מ"מ');
+    setScrubber('margin-outside', this.documentSettings.marginOutsideMm, 'מ"מ');
+    setScrubber('font-size', this.typographySettings.fontSizePt, 'pt');
+    setScrubber('line-height', this.typographySettings.lineHeightPt, 'pt');
+    return true;
+  }
+
   private render(): void {
     this.lastModeSig = '';
+    this.renderedStructureSig = JSON.stringify([
+      this.panelMode,
+      this.activeTab,
+      this.mode,
+      this.isCollapsed,
+      this.wizardStep,
+    ]);
     const prevBody = this.element.querySelector<HTMLElement>('.tok-inspector-body');
     if (prevBody) {
       this.savedScrollTop = prevBody.scrollTop;
@@ -365,11 +513,11 @@ export class ContextualInspector {
     }
 
     this.element.classList.remove('tok-collapsed');
-    this.element.classList.toggle('tok-insp-no-rail', this.panelMode !== 'settings');
+    this.element.classList.toggle('tok-insp-no-rail', this.panelMode === 'steps');
 
     const mainCol = el('div', 'tok-inspector-main');
 
-    // 1. Top bar of inspector
+    // 1. Unified compact top bar: collapse button + mode switch (Step-by-step vs Settings)
     const topBar = el('div', 'tok-inspector-top-bar');
 
     const collapseBtn = el('button', 'tok-btn tok-btn-ghost tok-insp-toggle-btn', {
@@ -382,18 +530,6 @@ export class ContextualInspector {
     collapseBtn.addEventListener('click', () => this.toggleCollapse());
     topBar.appendChild(collapseBtn);
 
-    const titleWrap = el('div', 'tok-insp-header-title-wrap');
-    const modeIcon: IconName = this.mode === 'text-edit' ? 'typography' : this.mode === 'text-frame' ? 'ruler' : 'pages';
-    titleWrap.appendChild(icon(modeIcon, 14));
-    const titleEl = el('span', 'tok-insp-header-title', undefined, t('inspInspectorTitle'));
-    titleWrap.appendChild(titleEl);
-    topBar.appendChild(titleWrap);
-    topBar.appendChild(el('span', undefined, { style: 'width:28px;' }));
-
-    mainCol.appendChild(topBar);
-
-    // Dual-mode toggle: Step-by-step vs Settings
-    const modeBar = el('div', 'tok-insp-mode-bar');
     const modeSeg = el('div', 'tok-seg tok-seg-compact', { role: 'tablist', 'aria-label': 'מצב פאנל עיצוב' });
     const stepsTabBtn = el('button', 'tok-seg-btn', {
       type: 'button',
@@ -423,8 +559,9 @@ export class ContextualInspector {
     });
     modeSeg.appendChild(stepsTabBtn);
     modeSeg.appendChild(settingsTabBtn);
-    modeBar.appendChild(modeSeg);
-    mainCol.appendChild(modeBar);
+    topBar.appendChild(modeSeg);
+
+    mainCol.appendChild(topBar);
 
     // 2. Scrollable Body (fixed list of tools, never hidden by context)
     const body = el('div', 'tok-inspector-body');
@@ -434,6 +571,11 @@ export class ContextualInspector {
       this.renderStepByStepWizard(body);
     } else {
       this.renderContextHeader(body);
+      if (this.mode === 'image-frame' && this.selectedImageInfo) {
+        this.appendContextualImageCard(body);
+      } else if (this.selectedTableInfo) {
+        this.appendContextualTableCard(body);
+      }
       if (this.activeTab === 'marking') {
         this.appendManualMarkingSection(body);
       }
@@ -457,7 +599,7 @@ export class ContextualInspector {
     }
     body.appendChild(el('div', 'tok-insp-spacer'));
 
-    // 4. Fixed Tool Rail (only shown in Settings mode)
+    // 4. Fixed Tool Rail (only in advanced settings mode)
     this.element.appendChild(mainCol);
     if (this.panelMode === 'settings') {
       this.element.appendChild(this.buildRail(false));
@@ -550,19 +692,13 @@ export class ContextualInspector {
     if (stepNum === 1) {
       container.appendChild(el('p', 'tok-wiz-hint', undefined, 'העבר עכבר כדי לראות על העמוד, לחץ כדי להחיל'));
       const grid = el('div', 'tok-wiz-tpl-grid');
-      // The same book kinds as the New Book dialog: a kind is a template plus a column
-      // count. "Commentary" is two columns of running text, not the Talmud page layout.
-      const templates = BOOK_KINDS.map((k) => ({
-        id: k.id,
-        template: k.template as string,
-        columns: k.columns,
-        drawColumnRule: Boolean(k.drawColumnRule),
-        title: t(k.titleKey as Parameters<typeof t>[0]),
-        desc: t(k.descKey as Parameters<typeof t>[0])
-      }));
-      const currentCols = this.documentSettings.columns || 1;
-      const current = templates.find((k) => k.template === this.documentSettings.templateType && k.columns === currentCols);
-      if (current) this.activeTemplateId = current.id;
+      const templates: { id: string; title: string; desc: string }[] = [
+        { id: 'prose', title: 'ספר קריאה', desc: 'טקסט רציף, טור אחד או שניים' },
+        { id: 'notes', title: 'ספר עיון', desc: 'טקסט ראשי עם הערות שוליים בתחתית' },
+        { id: 'gemara', title: 'צורת הדף', desc: 'גמרא במרכז, רש״י ותוספות מהצדדים' },
+        { id: 'mikraot', title: 'מקראות גדולות', desc: 'ארבעה טורים מקבילים של מקרא ומפרשים' },
+        { id: 'bulletin', title: 'עלון שבועי', desc: 'שני טורים מקבילים ומסגרת הודעות בתחתית' }
+      ];
       for (const tpl of templates) {
         const card = el('button', `tok-wiz-tpl-card${this.activeTemplateId === tpl.id ? ' is-active' : ''}`, {
           type: 'button',
@@ -573,7 +709,7 @@ export class ContextualInspector {
         card.addEventListener('mouseenter', () => {
           if (this.hoverPreviewTimer) clearTimeout(this.hoverPreviewTimer);
           this.hoverPreviewTimer = setTimeout(() => {
-            this.callbacks.onPreviewTemplate?.(tpl.template);
+            this.callbacks.onPreviewTemplate?.(tpl.id);
           }, 450);
         });
         card.addEventListener('mouseleave', () => {
@@ -590,27 +726,24 @@ export class ContextualInspector {
           }
           this.activeTemplateId = tpl.id;
           this.completedWizardSteps.add(1);
-          this.documentSettings.columns = tpl.columns;
-          this.documentSettings.drawColumnRule = tpl.drawColumnRule;
-          this.documentSettings.templateType = tpl.template;
-          this.callbacks.onApplyTemplate?.(tpl.template);
-          this.callbacks.onDocumentChange({ columns: tpl.columns, drawColumnRule: tpl.drawColumnRule, templateType: tpl.template });
+          this.callbacks.onApplyTemplate?.(tpl.id);
           this.render();
         });
         grid.appendChild(card);
       }
       container.appendChild(grid);
     } else if (stepNum === 2) {
-      this.appendDocumentSection(container, false);
+      this.appendDocumentSection(container, true);
     } else if (stepNum === 3) {
-      const sw = switchRow('הצג כותרת עליונה', Boolean(this.documentSettings.runningHeaderEnabled ?? false), (on) => {
+      const headerOn = this.documentSettings.runningHeaderEnabled ?? true;
+      const sw = switchRow('הצג כותרת עליונה', headerOn, (on) => {
         this.documentSettings.runningHeaderEnabled = on;
         this.callbacks.onDocumentChange({ runningHeaderEnabled: on } as Partial<DocumentSettings>);
         this.completedWizardSteps.add(3);
         this.render();
       });
       container.appendChild(sw);
-      if (!this.documentSettings.runningHeaderEnabled) return;
+      if (!headerOn) return;
 
       const rh = this.documentSettings.runningHeader ?? {
         rectoRule: 'CurrentSectionTitle' as const,
@@ -636,6 +769,7 @@ export class ContextualInspector {
         { value: 'LastMarkerOnPage', label: 'סימן/פרק אחרון בעמוד' },
         { value: 'Static', label: 'טקסט קבוע' },
       ];
+      // The engine's recto is an odd page, which in a Hebrew book is the left-hand one.
       container.appendChild(el('div', 'tok-inspector-sub', undefined, 'בעמוד השמאלי (אי-זוגי)'));
       container.appendChild(
         selectField(
@@ -704,14 +838,18 @@ export class ContextualInspector {
       container.appendChild(tRow);
 
       const aRow = el('div', 'tok-wiz-field-row');
-      aRow.appendChild(el('label', undefined, undefined, 'שם המחבר'));
-      const aIn = el('input', 'tok-input', { type: 'text', value: this.documentSettings.author ?? '' }) as HTMLInputElement;
+      aRow.appendChild(el('label', undefined, undefined, t('wizAuthor')));
+      const aIn = el('input', 'tok-input', { type: 'text', value: this.documentSettings.author || '' }) as HTMLInputElement;
       aIn.addEventListener('change', () => {
-        this.documentSettings.author = aIn.value.trim();
-        this.callbacks.onDocumentChange({ author: aIn.value.trim() });
+        const trimmed = aIn.value.trim();
+        this.documentSettings.author = trimmed || undefined;
+        this.callbacks.onDocumentChange({ author: trimmed });
+        this.completedWizardSteps.add(7);
       });
       aRow.appendChild(aIn);
       container.appendChild(aRow);
+
+      this.appendCoverControls(container);
     } else if (stepNum === 8) {
       this.appendPageNumberingCard(container);
       if (this.callbacks.onOpenTableOfContents) {
@@ -740,58 +878,42 @@ export class ContextualInspector {
       rail.appendChild(expandBtn);
     }
 
-    if (this.panelMode === 'settings') {
-      const tabs: { id: InspectorTab; label: string; icon: IconName }[] = [
-        { id: 'marking', label: t('inspTabMarking'), icon: 'edit' },
-        { id: 'typography', label: t('inspTabTypo'), icon: 'typography' },
-        { id: 'document', label: t('inspTabDoc'), icon: 'pages' },
-        { id: 'numbering', label: t('inspTabNumbering'), icon: 'file' },
-        { id: 'frame', label: t('inspTabFrame'), icon: 'frame' },
-        { id: 'advanced', label: t('inspTabAdvanced'), icon: 'settings' }
-      ];
-      for (const tab of tabs) {
-        const btn = el('button', 'tok-rail-btn', {
-          type: 'button',
-          'data-insp-tab': tab.id,
-          'aria-pressed': String(this.activeTab === tab.id),
-          title: tab.label
-        });
-        btn.appendChild(icon(tab.icon, 18));
-        btn.appendChild(el('span', undefined, undefined, tab.label));
-        btn.addEventListener('click', () => {
-          this.activeTab = tab.id;
-          this.savedScrollTop = 0;
-          if (this.isCollapsed) {
-            this.setCollapsed(false);
-          } else {
-            this.render();
-          }
-        });
-        rail.appendChild(btn);
-      }
+    if (this.panelMode === 'steps') {
+      return rail;
     }
 
-    if (collapsed) {
-      rail.appendChild(el('span', 'tok-rail-spacer'));
-      if (this.callbacks.onOpenWhatsNew) {
-        const bell = new UpdatesBellButton({
-          onClick: () => this.callbacks.onOpenWhatsNew?.(),
-          size: 16,
-          className: 'tok-btn tok-btn-ghost tok-insp-whatsnew-btn'
-        });
-        rail.appendChild(bell.element);
-      }
-      if (this.callbacks.onOpenSettings) {
-        const settingsBtn = el('button', 'tok-btn tok-btn-ghost tok-insp-settings-btn', {
-          type: 'button',
-          title: t('sidebarSettings'),
-          'aria-label': t('sidebarSettings')
-        });
-        settingsBtn.appendChild(icon('settings', 16));
-        settingsBtn.addEventListener('click', () => this.callbacks.onOpenSettings?.());
-        rail.appendChild(settingsBtn);
-      }
+    const tabs: { id: InspectorTab; label: string; icon: IconName }[] = [
+      { id: 'marking', label: t('inspTabMarking'), icon: 'edit' },
+      { id: 'typography', label: t('inspTabTypo'), icon: 'typography' },
+      { id: 'document', label: t('inspTabDoc'), icon: 'pages' },
+      { id: 'numbering', label: t('inspTabNumbering'), icon: 'file' },
+      { id: 'frame', label: t('inspTabFrame'), icon: 'frame' },
+      { id: 'advanced', label: t('inspTabAdvanced'), icon: 'settings' }
+    ];
+    for (const tab of tabs) {
+      const btn = el('button', 'tok-rail-btn', {
+        type: 'button',
+        'data-insp-tab': tab.id,
+        'aria-pressed': String(this.panelMode === 'settings' && this.activeTab === tab.id),
+        title: tab.label
+      });
+      btn.appendChild(icon(tab.icon, 18));
+      btn.appendChild(el('span', undefined, undefined, tab.label));
+      btn.addEventListener('click', () => {
+        const modeChanged = this.panelMode !== 'settings';
+        this.panelMode = 'settings';
+        this.activeTab = tab.id;
+        this.savedScrollTop = 0;
+        if (modeChanged) this.callbacks.onPanelModeChange?.('settings');
+        if (this.isCollapsed) {
+          this.setCollapsed(false);
+        } else {
+          this.render();
+        }
+      });
+      rail.appendChild(btn);
     }
+
     return rail;
   }
 
@@ -853,6 +975,11 @@ export class ContextualInspector {
       icon: 'sparkle',
       iconSize: 14,
       onClick: () => this.callbacks.onNormalizeNiqqud()
+    }));
+    const isHeSac = i18n.getLanguage() === 'he';
+    sacredCard.appendChild(switchRow(isHeSac ? 'נרמול ניקוד קבוע (שמירה ועימוד)' : 'Persistent Niqqud Normalization', Boolean(this.typographySettings.normalizeNiqqud), (v) => {
+      this.typographySettings.normalizeNiqqud = v;
+      this.callbacks.onTypographyChange({ normalizeNiqqud: v });
     }));
     sacredCard.appendChild(switchRow(t('inspDivineShield'), this.typographySettings.shieldDivineNames, (v) => {
       this.typographySettings.shieldDivineNames = v;
@@ -957,8 +1084,161 @@ export class ContextualInspector {
     c.appendChild(card);
   }
 
-  private appendDocumentSection(c: HTMLElement, withSacredWizard = true): void {
-    if (withSacredWizard) this.appendSacredWizardCard(c);
+  private appendCoverControls(host: HTMLElement): void {
+    const isHe = i18n.getLanguage() === 'he';
+    const resolved = resolveRecentBookCover({
+      name: this.documentSettings.title || 'ספר',
+      title: this.documentSettings.title,
+      author: this.documentSettings.author,
+      templateId: this.documentSettings.templateType,
+      coverImage: this.documentSettings.coverImage,
+      coverSubtitle: this.documentSettings.coverSubtitle,
+      coverBinding: this.documentSettings.coverBinding
+    });
+
+    // Preview + active status row
+    const previewRow = el('div', 'tok-insp-cover-row');
+    const thumb = el('div', 'tok-insp-cover-thumb', {
+      'aria-hidden': 'true',
+      style: `background:linear-gradient(155deg, ${resolved.binding.bgTop}, ${resolved.binding.bgBottom});`
+    });
+    if (resolved.kind === 'real' && resolved.imageSrc) {
+      const img = el('img', undefined, {
+        src: resolved.imageSrc,
+        alt: resolved.title,
+        referrerpolicy: 'no-referrer'
+      });
+      img.addEventListener('error', () => img.remove());
+      thumb.appendChild(img);
+    } else {
+      thumb.appendChild(el('span', undefined, {
+        style: `width:22px;height:1px;background:${resolved.binding.foil};opacity:0.75;`
+      }));
+    }
+    previewRow.appendChild(thumb);
+
+    const statusCol = el('div', undefined, { style: 'display:flex;flex-direction:column;gap:2px;min-width:0;flex:1;' });
+    statusCol.appendChild(el('div', undefined, { style: 'font-size:12px;font-weight:600;color:var(--tok-text-primary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;' },
+      resolved.kind === 'real' ? t('inspCoverRealActive') : (isHe ? resolved.binding.labelHe : resolved.binding.labelEn)
+    ));
+    statusCol.appendChild(el('div', 'tok-inspector-sub', { style: 'margin:0;' }, t('inspCoverDesc')));
+    previewRow.appendChild(statusCol);
+    host.appendChild(previewRow);
+
+    // Binding leather color selector
+    const currentChoice: TorahBindingChoice = this.documentSettings.coverBinding || 'auto';
+    host.appendChild(el('div', 'tok-inspector-sub', undefined, t('inspCoverBinding')));
+    const swatches = el('div', 'tok-insp-cover-swatches', { role: 'group', 'aria-label': t('inspCoverBinding') });
+    const autoBtn = el('button', 'tok-cover-swatch-btn tok-cover-swatch-auto', {
+      type: 'button',
+      'aria-pressed': String(currentChoice === 'auto'),
+      'data-cover-binding': 'auto',
+      title: t('inspCoverBindingAuto')
+    }, t('inspCoverBindingAuto'));
+    autoBtn.addEventListener('click', () => {
+      this.documentSettings.coverBinding = 'auto';
+      this.callbacks.onDocumentChange({ coverBinding: 'auto' });
+      this.completedWizardSteps.add(7);
+      this.render();
+    });
+    swatches.appendChild(autoBtn);
+
+    for (const bid of TORAH_BINDING_ORDER) {
+      const preset = TORAH_BINDINGS[bid];
+      const label = isHe ? preset.labelHe : preset.labelEn;
+      const btn = el('button', 'tok-cover-swatch-btn', {
+        type: 'button',
+        'aria-label': label,
+        'aria-pressed': String(currentChoice === bid),
+        'data-cover-binding': bid,
+        title: label,
+        style: `background:linear-gradient(155deg, ${preset.bgTop}, ${preset.bgBottom});`
+      });
+      btn.addEventListener('click', () => {
+        this.documentSettings.coverBinding = bid;
+        this.callbacks.onDocumentChange({ coverBinding: bid });
+        this.completedWizardSteps.add(7);
+        this.render();
+      });
+      swatches.appendChild(btn);
+    }
+    host.appendChild(swatches);
+
+    // Optional subtitle on cover
+    const subWrap = el('div', 'tok-field');
+    subWrap.appendChild(el('label', 'tok-field-label', undefined, t('inspCoverSubtitle')));
+    const subIn = el('input', 'tok-input', {
+      type: 'text',
+      value: this.documentSettings.coverSubtitle || '',
+      placeholder: t('inspCoverSubtitlePlaceholder'),
+      'data-focus-key': 'cover-subtitle'
+    }) as HTMLInputElement;
+    subIn.addEventListener('change', () => {
+      const trimmed = subIn.value.trim();
+      this.documentSettings.coverSubtitle = trimmed || undefined;
+      this.callbacks.onDocumentChange({ coverSubtitle: trimmed || '' });
+      this.completedWizardSteps.add(7);
+      this.render();
+    });
+    subWrap.appendChild(subIn);
+    host.appendChild(subWrap);
+
+    // Upload real cover image / remove image
+    const fileInput = el('input', 'tok-visually-hidden', {
+      type: 'file',
+      accept: 'image/png,image/jpeg,image/webp,image/svg+xml',
+      'aria-label': t('inspCoverUpload')
+    }) as HTMLInputElement;
+    fileInput.addEventListener('change', async () => {
+      const file = fileInput.files?.[0];
+      if (!file) return;
+      try {
+        const dataUrl = await resizeCoverImageFile(file);
+        if (!dataUrl || !dataUrl.startsWith('data:image/')) return;
+        this.documentSettings.coverImage = dataUrl;
+        this.callbacks.onDocumentChange({ coverImage: dataUrl });
+        this.completedWizardSteps.add(7);
+        this.render();
+      } catch (err) {
+        console.warn('[TOK] Failed to read cover image:', err);
+      }
+    });
+
+    const actionRow = el('div', 'tok-cover-action-row');
+    actionRow.appendChild(fileInput);
+    actionRow.appendChild(button(resolved.kind === 'real' ? t('inspCoverReplace') : t('inspCoverUpload'), {
+      className: 'tok-btn tok-btn-secondary tok-btn-sm',
+      icon: 'image',
+      iconSize: 13,
+      attrs: { 'data-action': 'choose-cover-image' },
+      onClick: () => fileInput.click()
+    }));
+    if (resolved.kind === 'real') {
+      actionRow.appendChild(button(t('inspCoverRemove'), {
+        className: 'tok-btn tok-btn-ghost tok-btn-sm',
+        icon: 'trash',
+        iconSize: 13,
+        attrs: { 'data-action': 'remove-cover-image' },
+        onClick: () => {
+          this.documentSettings.coverImage = undefined;
+          this.callbacks.onDocumentChange({ coverImage: '' });
+          this.render();
+        }
+      }));
+    }
+    host.appendChild(actionRow);
+  }
+
+  private appendDocumentSection(c: HTMLElement, inSteps = false): void {
+    // The step-by-step panel shows page setup only: the cover has its own step.
+    if (!inSteps) {
+      this.appendSacredWizardCard(c);
+
+      // 0. Shelf Book Cover & Binding
+      const coverCard = this.createCard(t('inspCoverTitle'));
+      this.appendCoverControls(coverCard);
+      c.appendChild(coverCard);
+    }
 
     // 1. Page size
     const sizeCard = this.createCard(t('inspPageSize'));
@@ -1073,6 +1353,67 @@ export class ContextualInspector {
   // =========================================================================
   // Section 3: Frame Geometry, Flow & Alignment
   // =========================================================================
+  private appendContextualImageCard(c: HTMLElement): void {
+    const info = this.selectedImageInfo;
+    if (!info) return;
+    const isHe = i18n.getLanguage() === 'he';
+    const card = this.createCard(isHe ? 'מאפייני תמונה (הקשר ישיר)' : 'Image Properties');
+    if (info.assetPath) {
+      card.appendChild(el('div', 'tok-inspector-sub', { dir: 'ltr', style: 'overflow:hidden;text-overflow:ellipsis;white-space:nowrap;' }, `${info.assetPath} (${info.dpi || 300} DPI)`));
+    }
+    card.appendChild(selectField(isHe ? 'גלישת טקסט סביב תמונה' : 'Text Wrap', [
+      { value: 'inline', label: isHe ? 'בתוך השורה' : 'Inline' },
+      { value: 'block', label: isHe ? 'בלוק נפרד' : 'Block' },
+      { value: 'wrap-around', label: isHe ? 'גלישת טקסט מסביב' : 'Wrap Around' }
+    ], info.wrapMode, (val) => {
+      info.wrapMode = val;
+      this.callbacks.onImageInlineChange?.({ wrapMode: val });
+    }));
+    card.appendChild(this.row(
+      this.createScrubber(isHe ? 'מרווח גלישה' : 'Standoff', info.marginMm, t('unitMm'), 0, 20, (v) => {
+        info.marginMm = v;
+        this.callbacks.onImageInlineChange?.({ marginMm: v });
+      }),
+      this.createScrubber(isHe ? 'עובי מסגרת' : 'Border', info.borderWidthPt, 'pt', 0, 10, (v) => {
+        info.borderWidthPt = v;
+        this.callbacks.onImageInlineChange?.({ borderWidthPt: v });
+      })
+    ));
+    if (this.callbacks.onOpenImageProperties) {
+      card.appendChild(button(isHe ? 'עריכת תמונה וחיתוך מלאה...' : 'Full Image & Crop Editor...', {
+        className: 'tok-btn tok-btn-secondary tok-btn-block tok-btn-sm',
+        onClick: () => this.callbacks.onOpenImageProperties?.()
+      }));
+    }
+    c.appendChild(card);
+  }
+
+  private appendContextualTableCard(c: HTMLElement): void {
+    const info = this.selectedTableInfo;
+    if (!info) return;
+    const isHe = i18n.getLanguage() === 'he';
+    const card = this.createCard(isHe ? 'מאפייני טבלה (הקשר ישיר)' : 'Table Properties');
+    card.appendChild(selectField(isHe ? 'גבולות טבלה' : 'Table Borders', [
+      { value: 'all', label: isHe ? 'כל הגבולות' : 'All Borders' },
+      { value: 'horizontal', label: isHe ? 'קווים אופקיים בלבד' : 'Horizontal Only' },
+      { value: 'none', label: isHe ? 'ללא גבולות' : 'No Borders' }
+    ], info.borderStyle, (val) => {
+      info.borderStyle = val;
+      this.callbacks.onTableInlineChange?.({ borderStyle: val });
+    }));
+    card.appendChild(this.createScrubber(isHe ? 'ריפוד תאים' : 'Cell Padding', info.cellPaddingPt, 'pt', 0, 24, (v) => {
+      info.cellPaddingPt = v;
+      this.callbacks.onTableInlineChange?.({ cellPaddingPt: v });
+    }));
+    if (this.callbacks.onOpenTableEditor) {
+      card.appendChild(button(isHe ? 'עורך תאי טבלה מלא...' : 'Full Table Editor...', {
+        className: 'tok-btn tok-btn-secondary tok-btn-block tok-btn-sm',
+        onClick: () => this.callbacks.onOpenTableEditor?.()
+      }));
+    }
+    c.appendChild(card);
+  }
+
   private appendFrameSection(c: HTMLElement): void {
 
     // 1. Geometry
@@ -1097,6 +1438,10 @@ export class ContextualInspector {
         this.callbacks.onFrameChange({ id: this.selectedFrame.id, heightMm: v });
       })
     ));
+    geoCard.appendChild(this.createScrubber(i18n.getLanguage() === 'he' ? 'סיבוב' : 'Rotation', this.selectedFrame.rotationDeg ?? 0, '°', -180, 180, (v) => {
+      this.selectedFrame.rotationDeg = v;
+      this.callbacks.onFrameChange({ id: this.selectedFrame.id, rotationDeg: v });
+    }));
 
     const isLocked = Boolean(this.selectedFrame.isLocked);
     geoCard.appendChild(button(isLocked ? t('inspUnlockFrame') : t('inspLockFrame'), {
@@ -1127,10 +1472,45 @@ export class ContextualInspector {
       this.callbacks.onFrameChange({ id: this.selectedFrame.id, flowId: this.selectedFrame.flowId });
       this.render();
     }));
-    const thread = el('div', 'tok-status-line');
-    thread.appendChild(el('span', undefined, undefined, t('inspThreading')));
-    thread.appendChild(el('span', undefined, { dir: 'ltr', style: 'color:var(--tok-accent-text)' }, this.selectedFrame.nextFrameId || t('inspNone')));
-    flowCard.appendChild(thread);
+    flowCard.appendChild(this.row(
+      this.createScrubber(t('inspColumns'), this.selectedFrame.columns || 1, '', 1, 6, (v) => {
+        const cols = Math.max(1, Math.round(v));
+        this.selectedFrame.columns = cols;
+        this.callbacks.onFrameChange({ id: this.selectedFrame.id, columns: cols });
+      }),
+      this.createScrubber(t('inspColumnGap'), this.selectedFrame.columnGapMm ?? 4, t('unitMm'), 0, 30, (v) => {
+        this.selectedFrame.columnGapMm = v;
+        this.callbacks.onFrameChange({ id: this.selectedFrame.id, columnGapMm: v });
+      })
+    ));
+    const isHeFlow = i18n.getLanguage() === 'he';
+    const threadRow = el('div', undefined, { style: 'display:flex;align-items:center;gap:6px;margin-top:6px' });
+    threadRow.appendChild(el('span', undefined, { style: 'font-size:12px;color:var(--tok-text-secondary);white-space:nowrap' }, t('inspThreading')));
+    const nextInput = el('input', 'tok-input', {
+      type: 'text',
+      dir: 'ltr',
+      placeholder: t('inspNone'),
+      style: 'flex:1;min-width:0;height:26px;font-size:12px'
+    }) as HTMLInputElement;
+    nextInput.value = this.selectedFrame.nextFrameId || '';
+    nextInput.addEventListener('change', () => {
+      const val = nextInput.value.trim() || undefined;
+      this.selectedFrame.nextFrameId = val;
+      this.callbacks.onFrameChange({ id: this.selectedFrame.id, nextFrameId: val });
+      this.render();
+    });
+    threadRow.appendChild(nextInput);
+    if (this.selectedFrame.nextFrameId) {
+      threadRow.appendChild(button(isHeFlow ? 'נתק' : 'Unlink', {
+        className: 'tok-btn tok-btn-sm',
+        onClick: () => {
+          this.selectedFrame.nextFrameId = undefined;
+          this.callbacks.onFrameChange({ id: this.selectedFrame.id, nextFrameId: undefined });
+          this.render();
+        }
+      }));
+    }
+    flowCard.appendChild(threadRow);
     c.appendChild(flowCard);
 
     // 3. Insets & vertical alignment
@@ -1192,6 +1572,93 @@ export class ContextualInspector {
       onClick: () => this.callbacks.onAlignFrames('distribute-h')
     }));
     c.appendChild(alignDistCard);
+
+    // 4. L-Shape & Polygon Frame Geometry
+    const polyCard = this.createCard(isHe ? 'צורת מסגרת (L-Shape / מצולע)' : 'L-Shape & Polygon Frame');
+    polyCard.appendChild(switchRow(isHe ? 'הפעל מסגרת מצולעת / L-Shape' : 'Enable L-Shape / Polygon', Boolean(this.selectedFrame.isLShaped), (v) => {
+      this.selectedFrame.isLShaped = v;
+      if (v && (!this.selectedFrame.polygonVertices || this.selectedFrame.polygonVertices.length < 3)) {
+        const w = this.selectedFrame.widthMm || 120;
+        const h = this.selectedFrame.heightMm || 180;
+        this.selectedFrame.polygonVertices = [
+          { xMm: 0, yMm: 0 },
+          { xMm: w, yMm: 0 },
+          { xMm: w, yMm: Math.round(h * 0.45) },
+          { xMm: Math.round(w * 0.5), yMm: Math.round(h * 0.45) },
+          { xMm: Math.round(w * 0.5), yMm: h },
+          { xMm: 0, yMm: h }
+        ];
+      }
+      this.callbacks.onFrameChange({
+        id: this.selectedFrame.id,
+        isLShaped: this.selectedFrame.isLShaped,
+        polygonVertices: this.selectedFrame.polygonVertices
+      });
+      this.render();
+    }));
+    if (this.selectedFrame.isLShaped) {
+      const w = this.selectedFrame.widthMm || 120;
+      const h = this.selectedFrame.heightMm || 180;
+      const presetRow = el('div', undefined, { style: 'display:flex;gap:6px;flex-wrap:wrap;' });
+      presetRow.appendChild(button(isHe ? 'L ימני' : 'Right L', {
+        className: 'tok-btn tok-btn-sm',
+        onClick: () => {
+          this.selectedFrame.polygonVertices = [
+            { xMm: 0, yMm: 0 }, { xMm: w, yMm: 0 }, { xMm: w, yMm: h },
+            { xMm: Math.round(w * 0.5), yMm: h }, { xMm: Math.round(w * 0.5), yMm: Math.round(h * 0.45) }, { xMm: 0, yMm: Math.round(h * 0.45) }
+          ];
+          this.callbacks.onFrameChange({ id: this.selectedFrame.id, isLShaped: true, polygonVertices: this.selectedFrame.polygonVertices });
+          this.render();
+        }
+      }));
+      presetRow.appendChild(button(isHe ? 'L שמאלי' : 'Left L', {
+        className: 'tok-btn tok-btn-sm',
+        onClick: () => {
+          this.selectedFrame.polygonVertices = [
+            { xMm: 0, yMm: 0 }, { xMm: w, yMm: 0 }, { xMm: w, yMm: Math.round(h * 0.45) },
+            { xMm: Math.round(w * 0.5), yMm: Math.round(h * 0.45) }, { xMm: Math.round(w * 0.5), yMm: h }, { xMm: 0, yMm: h }
+          ];
+          this.callbacks.onFrameChange({ id: this.selectedFrame.id, isLShaped: true, polygonVertices: this.selectedFrame.polygonVertices });
+          this.render();
+        }
+      }));
+      polyCard.appendChild(presetRow);
+
+      const verts = this.selectedFrame.polygonVertices || [];
+      verts.forEach((v, idx) => {
+        const row = el('div', undefined, { style: 'display:flex;align-items:center;gap:4px;' });
+        row.appendChild(el('span', undefined, { style: 'font-size:11px;color:var(--tok-text-muted);width:20px;' }, `V${idx + 1}`));
+        const xIn = el('input', 'tok-input', { type: 'number', value: String(v.xMm), style: 'height:24px;font-size:11px;' }) as HTMLInputElement;
+        const yIn = el('input', 'tok-input', { type: 'number', value: String(v.yMm), style: 'height:24px;font-size:11px;' }) as HTMLInputElement;
+        xIn.onchange = () => {
+          v.xMm = parseFloat(xIn.value) || 0;
+          this.callbacks.onFrameChange({ id: this.selectedFrame.id, isLShaped: true, polygonVertices: [...verts] });
+        };
+        yIn.onchange = () => {
+          v.yMm = parseFloat(yIn.value) || 0;
+          this.callbacks.onFrameChange({ id: this.selectedFrame.id, isLShaped: true, polygonVertices: [...verts] });
+        };
+        row.append(xIn, yIn);
+        if (verts.length > 3) {
+          row.appendChild(iconButton('close', isHe ? 'הסר קודקוד' : 'Remove vertex', () => {
+            verts.splice(idx, 1);
+            this.callbacks.onFrameChange({ id: this.selectedFrame.id, isLShaped: true, polygonVertices: [...verts] });
+            this.render();
+          }, { size: 11, className: 'tok-btn tok-btn-ghost tok-btn-xs' }));
+        }
+        polyCard.appendChild(row);
+      });
+      polyCard.appendChild(button(isHe ? '+ הוסף קודקוד' : '+ Add Vertex', {
+        className: 'tok-btn tok-btn-sm',
+        onClick: () => {
+          verts.push({ xMm: Math.round(w * 0.5), yMm: Math.round(h * 0.5) });
+          this.selectedFrame.polygonVertices = verts;
+          this.callbacks.onFrameChange({ id: this.selectedFrame.id, isLShaped: true, polygonVertices: [...verts] });
+          this.render();
+        }
+      }));
+    }
+    c.appendChild(polyCard);
   }
 
   private appendTypographyCard(c: HTMLElement): void {
@@ -1229,6 +1696,51 @@ export class ContextualInspector {
         this.callbacks.onTypographyChange({ lineHeightPt: v, isOverride: true });
       })
     ));
+    const isHeTypo = i18n.getLanguage() === 'he';
+    fontCard.appendChild(this.row(
+      this.createScrubber(isHeTypo ? 'ריווח תווים' : 'Tracking', Math.round((this.typographySettings.trackingEm ?? 0) * 100), '%', -10, 50, (v) => {
+        const em = Math.round(v) / 100;
+        this.typographySettings.trackingEm = em;
+        this.typographySettings.isOverride = true;
+        this.callbacks.onTypographyChange({ trackingEm: em, isOverride: true });
+      }),
+      this.createScrubber(isHeTypo ? 'מרווח פסקאות' : 'Para Spacing', this.typographySettings.paragraphSpacingPt ?? 0, 'pt', 0, 48, (v) => {
+        this.typographySettings.paragraphSpacingPt = v;
+        this.typographySettings.isOverride = true;
+        this.callbacks.onTypographyChange({ paragraphSpacingPt: v, isOverride: true });
+      })
+    ));
+    fontCard.appendChild(this.row(
+      this.createScrubber(isHeTypo ? 'כניסת שורה א׳' : 'First Indent', this.typographySettings.firstLineIndentMm ?? 0, t('unitMm'), 0, 30, (v) => {
+        this.typographySettings.firstLineIndentMm = v;
+        this.typographySettings.isOverride = true;
+        this.callbacks.onTypographyChange({ firstLineIndentMm: v, isOverride: true });
+      }),
+      this.createScrubber(isHeTypo ? 'יתומים ואלמנות' : 'Orphan/Widow', this.typographySettings.keepLinesTogether ?? 2, '', 1, 5, (v) => {
+        const lines = Math.max(1, Math.round(v));
+        this.typographySettings.keepLinesTogether = lines;
+        this.typographySettings.isOverride = true;
+        this.callbacks.onTypographyChange({ keepLinesTogether: lines, isOverride: true });
+      })
+    ));
+    fontCard.appendChild(segmented(isHeTypo ? 'כיוון פסקה' : 'Direction', [
+      { id: 'RTL', label: 'RTL (ימין לשמאל)' },
+      { id: 'LTR', label: 'LTR (שמאל לימין)' }
+    ], this.typographySettings.direction || 'RTL', (id) => {
+      const dir = id as 'RTL' | 'LTR';
+      this.typographySettings.direction = dir;
+      this.typographySettings.isOverride = true;
+      this.callbacks.onTypographyChange({ direction: dir, isOverride: true });
+    }, { fill: true }));
+    fontCard.appendChild(switchRow(isHeTypo ? 'ריווח זוגות אותיות (Kerning)' : 'Kerning', this.typographySettings.kerning !== false, (v) => {
+      this.typographySettings.kerning = v;
+      this.typographySettings.isOverride = true;
+      this.callbacks.onTypographyChange({ kerning: v, isOverride: true });
+    }));
+    fontCard.appendChild(switchRow(isHeTypo ? 'איזון פסקה אופטימלי (Knuth-Plass)' : 'Knuth-Plass Line Breaking', this.typographySettings.knuthPlassEnabled !== false, (v) => {
+      this.typographySettings.knuthPlassEnabled = v;
+      this.callbacks.onTypographyChange({ knuthPlassEnabled: v });
+    }));
     c.appendChild(fontCard);
   }
 
@@ -1361,7 +1873,7 @@ export class ContextualInspector {
       this.callbacks.onTypographyChange({ justification: j });
     }));
     const letters = el('div', 'tok-letter-chips', { role: 'group', 'aria-label': t('inspTier2') });
-    for (const l of ['א', 'ה', 'ל', 'ת', 'ר', 'ם']) {
+    for (const l of ['א', 'ה', 'ל', 'ת', 'ר', 'ם', 'ד', 'ך']) {
       const on = j.tier2OheltaremLetters.includes(l);
       const chip = el('button', 'tok-letter-chip', { type: 'button', 'aria-pressed': String(on) }, l);
       chip.addEventListener('click', () => {
@@ -1774,18 +2286,55 @@ export class ContextualInspector {
       }));
     }
 
-    for (const app of this.footnoteApparatuses) {
+    appCard.appendChild(button('+ הוסף מערכת הערות מותאמת', {
+      className: 'tok-btn tok-btn-secondary tok-btn-block tok-btn-sm',
+      onClick: () => {
+        const idx = this.footnoteApparatuses.length + 1;
+        this.footnoteApparatuses.push({
+          id: `app_${Date.now().toString(36)}`,
+          name: `מערכת הערות ${idx}`,
+          numbering_style: 'Symbols',
+          columns: 1,
+          column_gap_pt: 10,
+          max_height_ratio: 0.4,
+          draw_separator_rule: true,
+          font_family: DEFAULT_DOCUMENT_FONT,
+          font_size_pt: 9.5,
+          line_height_pt: 12
+        });
+        this.callbacks.onFootnoteApparatusesChange?.([...this.footnoteApparatuses]);
+        this.render();
+      }
+    }));
+
+    for (let appIdx = 0; appIdx < this.footnoteApparatuses.length; appIdx++) {
+      const app = this.footnoteApparatuses[appIdx];
       const item = el('div', 'tok-apparatus-row', {
         'data-apparatus-id': app.id,
-        style: 'display:flex;flex-direction:column;gap:4px;padding:6px 8px;border:1px solid var(--tok-border-subtle);border-radius:6px;margin-top:6px;'
+        style: 'display:flex;flex-direction:column;gap:6px;padding:8px;border:1px solid var(--tok-border-subtle);border-radius:6px;margin-top:6px;'
       });
-      const head = el('div', undefined, { style: 'display:flex;justify-content:space-between;align-items:center;font-size:12px;font-weight:600;' });
+      const head = el('div', undefined, { style: 'display:flex;justify-content:space-between;align-items:center;font-size:12px;font-weight:600;gap:6px;' });
       head.appendChild(el('span', undefined, undefined, app.name));
-      const numBadge = app.numbering_style === 'HebrewGematria' ? 'א, ב, ג' : app.numbering_style === 'ArabicNumerals' ? '1, 2, 3' : '*';
-      head.appendChild(el('span', 'tok-badge', { style: 'font-size:10px;' }, `${numBadge} · ${app.columns} טורים`));
+      const numBadge = app.numbering_style === 'HebrewGematria'
+        ? 'א, ב, ג'
+        : app.numbering_style === 'ArabicNumerals'
+          ? '1, 2, 3'
+          : app.numbering_style === 'Symbols'
+            ? '*, †'
+            : 'ללא מספור';
+      const headRight = el('div', undefined, { style: 'display:flex;align-items:center;gap:4px;' });
+      headRight.appendChild(el('span', 'tok-badge', { style: 'font-size:10px;' }, `${numBadge} · ${app.columns} טורים`));
+      if (this.footnoteApparatuses.length > 1) {
+        headRight.appendChild(iconButton('trash', 'הסר מערכת הערות', () => {
+          this.footnoteApparatuses.splice(appIdx, 1);
+          this.callbacks.onFootnoteApparatusesChange?.([...this.footnoteApparatuses]);
+          this.render();
+        }, { size: 12, className: 'tok-btn tok-btn-ghost tok-btn-sm' }));
+      }
+      head.appendChild(headRight);
       item.appendChild(head);
 
-      const controls = el('div', undefined, { style: 'display:flex;gap:6px;align-items:center;' });
+      const controls = el('div', undefined, { style: 'display:flex;gap:6px;align-items:center;flex-wrap:wrap;' });
       const colToggle = button(app.columns === 2 ? '2 טורים' : 'טור 1', {
         className: 'tok-btn tok-btn-sm',
         attrs: { 'data-apparatus-cols-toggle': app.id },
@@ -1795,18 +2344,38 @@ export class ContextualInspector {
           this.render();
         }
       });
-      const numToggle = button(app.numbering_style === 'HebrewGematria' ? 'אותיות' : 'ספרות', {
-        className: 'tok-btn tok-btn-sm',
-        attrs: { 'data-apparatus-num-toggle': app.id },
-        onClick: () => {
-          app.numbering_style = app.numbering_style === 'HebrewGematria' ? 'ArabicNumerals' : 'HebrewGematria';
-          this.callbacks.onFootnoteApparatusesChange?.([...this.footnoteApparatuses]);
-          this.render();
-        }
-      });
       controls.appendChild(colToggle);
-      controls.appendChild(numToggle);
+      controls.appendChild(selectField('סגנון מספור', [
+        { value: 'HebrewGematria', label: 'אותיות (א, ב, ג)' },
+        { value: 'ArabicNumerals', label: 'ספרות (1, 2, 3)' },
+        { value: 'Symbols', label: 'סמלים (*, †, ‡)' },
+        { value: 'Unnumbered', label: 'ללא מספור' }
+      ], app.numbering_style, (val) => {
+        app.numbering_style = val as FootnoteNumberingStyle;
+        this.callbacks.onFootnoteApparatusesChange?.([...this.footnoteApparatuses]);
+        this.render();
+      }));
       item.appendChild(controls);
+
+      const availFonts = getAvailableFonts().map((f) => ({ value: f.family, label: f.label }));
+      item.appendChild(selectField('גופן הערות', availFonts, app.font_family || DEFAULT_DOCUMENT_FONT, (val) => {
+        app.font_family = val;
+        this.callbacks.onFootnoteApparatusesChange?.([...this.footnoteApparatuses]);
+      }));
+      item.appendChild(this.row(
+        this.createScrubber('גודל גופן', app.font_size_pt ?? 9.5, 'pt', 6, 20, (v) => {
+          app.font_size_pt = v;
+          this.callbacks.onFootnoteApparatusesChange?.([...this.footnoteApparatuses]);
+        }),
+        this.createScrubber('גובה שורה', app.line_height_pt ?? 12, 'pt', 7, 28, (v) => {
+          app.line_height_pt = v;
+          this.callbacks.onFootnoteApparatusesChange?.([...this.footnoteApparatuses]);
+        })
+      ));
+      item.appendChild(this.createScrubber('גובה מקסימלי בעמוד', Math.round((app.max_height_ratio ?? 0.4) * 100), '%', 10, 85, (v) => {
+        app.max_height_ratio = Math.round(v) / 100;
+        this.callbacks.onFootnoteApparatusesChange?.([...this.footnoteApparatuses]);
+      }));
       appCard.appendChild(item);
     }
 
@@ -1838,39 +2407,69 @@ export class ContextualInspector {
       })
     ));
 
-    // Sidenotes / Marginalia (מסורת הש״ס / עין משפט / מראי מקומות בצד)
-    appCard.appendChild(el('div', 'tok-inspector-sub', { style: 'margin-top:8px;' }, 'הערות צד ומראי מקומות (Sidenotes)'));
-    appCard.appendChild(selectField('מיקום הערות צד בשוליים', [
-      { value: 'outer', label: 'שוליים חיצוניים (ברירת מחדל)' },
-      { value: 'spine', label: 'שולי השדרה (פנימיים)' },
-      { value: 'right', label: 'צד ימין קבוע' },
-      { value: 'left', label: 'צד שמאל קבוע' }
-    ], 'outer', (side) => {
-      this.callbacks.onDocumentChange({
-        cleanupOptions: { ...(this.documentSettings.cleanupOptions || {}), sidenoteMarginSide: side }
-      });
+    // Sidenotes / Marginalia
+    appCard.appendChild(el('div', 'tok-inspector-sub', { style: 'margin-top:8px;' }, t('inspSidenotesSub')));
+    const currentSidenoteSide = this.documentSettings.sidenoteMarginSide || 'outer';
+    appCard.appendChild(selectField(t('inspSidenotesSide'), [
+      { value: 'outer', label: t('inspSidenotesOuter') },
+      { value: 'spine', label: t('inspSidenotesSpine') },
+      { value: 'right', label: t('inspSidenotesRight') },
+      { value: 'left', label: t('inspSidenotesLeft') }
+    ], currentSidenoteSide, (side) => {
+      const typedSide = side as 'outer' | 'spine' | 'right' | 'left';
+      this.documentSettings.sidenoteMarginSide = typedSide;
+      this.callbacks.onDocumentChange({ sidenoteMarginSide: typedSide });
     }));
 
     c.appendChild(appCard);
 
-    // Sacred Engine Tools (torah_index, tanakh/masoretic, optical_margin)
-    const toolsCard = this.createCard('כלי קודש וטיפוגרפיה מתקדמת');
-    toolsCard.appendChild(switchRow('יישור שוליים אופטי (Optical Margin)', true, (v) => {
-      this.callbacks.onDocumentChange({
-        cleanupOptions: { ...(this.documentSettings.cleanupOptions || {}), opticalMarginEnabled: v }
-      });
-    }, { description: 'תליית גרשיים וסימני פיסוק מעבר לקו השוליים ליישור חזותי מושלם' }));
-    toolsCard.appendChild(switchRow('טעמי מקרא וניקוד מסורתי (Masoretic)', true, (v) => {
-      this.callbacks.onDocumentChange({
-        cleanupOptions: { ...(this.documentSettings.cleanupOptions || {}), masoreticTypography: v }
-      });
-    }, { description: 'דיוק OpenType mark/mkmk ונו״ן הפוכה (U+05C6) בפסוקי תנ״ך' }));
-    toolsCard.appendChild(button('חלץ מפתחות תורניים אוטומטיים (Torah Index)', {
+    // Sacred Engine Tools (torah_index, tanakh/masoretic, optical_margin, hyphenation)
+    const toolsCard = this.createCard(t('inspSacredToolsTitle'));
+    const opticalEnabled = this.documentSettings.opticalMarginEnabled ?? true;
+    toolsCard.appendChild(switchRow(t('inspOpticalMargin'), opticalEnabled, (v) => {
+      this.documentSettings.opticalMarginEnabled = v;
+      this.callbacks.onDocumentChange({ opticalMarginEnabled: v });
+    }, { description: t('inspOpticalMarginDesc') }));
+    const masoreticEnabled = this.documentSettings.masoreticTypography ?? true;
+    toolsCard.appendChild(switchRow(t('inspMasoretic'), masoreticEnabled, (v) => {
+      this.documentSettings.masoreticTypography = v;
+      this.callbacks.onDocumentChange({ masoreticTypography: v });
+      this.render();
+    }, { description: t('inspMasoreticDesc') }));
+    if (masoreticEnabled) {
+      const isHeMas = i18n.getLanguage() === 'he';
+      const opts = this.documentSettings.masoreticOptions || {
+        contextualAlternates: true,
+        rareCantillation: true,
+        poeticAccentsEmet: false,
+        invertedNun: true
+      };
+      const updateMasOpt = (patch: Partial<typeof opts>) => {
+        const next = { ...opts, ...patch };
+        this.documentSettings.masoreticOptions = next;
+        this.callbacks.onDocumentChange({ masoreticOptions: next });
+      };
+      const subBox = el('div', undefined, { style: 'padding-inline-start:12px;border-inline-start:2px solid var(--tok-border-subtle);margin:4px 0 6px;display:flex;flex-direction:column;gap:4px' });
+      subBox.appendChild(switchRow(isHeMas ? 'טעמי אמ״ת (תהלים, משלי, איוב)' : 'Sifrei Emet Poetic Accents', opts.poeticAccentsEmet, (v) => updateMasOpt({ poeticAccentsEmet: v })));
+      subBox.appendChild(switchRow(isHeMas ? 'טעמים נדירים' : 'Rare Cantillation Marks', opts.rareCantillation, (v) => updateMasOpt({ rareCantillation: v })));
+      subBox.appendChild(switchRow(isHeMas ? 'אלטרנטיבות הקשריות (calt)' : 'Contextual Alternates (calt)', opts.contextualAlternates, (v) => updateMasOpt({ contextualAlternates: v })));
+      subBox.appendChild(switchRow(isHeMas ? 'נו״ן הפוכה' : 'Inverted Nun', opts.invertedNun, (v) => updateMasOpt({ invertedNun: v })));
+      toolsCard.appendChild(subBox);
+    }
+    const currentHyphenPolicy = this.documentSettings.hyphenationPolicy || 'off';
+    toolsCard.appendChild(selectField(t('inspHyphenPolicy'), [
+      { value: 'off', label: t('inspHyphenOff') },
+      { value: 'maqaf', label: t('inspHyphenMaqaf') },
+      { value: 'morphological', label: t('inspHyphenMorph') }
+    ], currentHyphenPolicy, (val) => {
+      const policy = val as 'off' | 'maqaf' | 'morphological';
+      this.documentSettings.hyphenationPolicy = policy;
+      this.callbacks.onDocumentChange({ hyphenationPolicy: policy });
+    }));
+    toolsCard.appendChild(button(t('inspBuildTorahIndex'), {
       className: 'tok-btn tok-btn-secondary tok-btn-block tok-btn-sm',
       onClick: () => {
-        this.callbacks.onDocumentChange({
-          cleanupOptions: { ...(this.documentSettings.cleanupOptions || {}), buildTorahIndex: Date.now() }
-        });
+        this.callbacks.onOpenTorahIndex?.();
       }
     }));
     c.appendChild(toolsCard);
@@ -1915,7 +2514,7 @@ export class ContextualInspector {
       patternError.hidden = true;
       patternInput.removeAttribute('aria-invalid');
     });
-    const styleSelect = el('select', 'tok-input', { 'data-grep-custom-style': 'true' });
+    const styleSelect = el('select', 'tok-select', { 'data-grep-custom-style': 'true' });
     for (const opt of [
       { id: 'parens-80', label: t('inspLiveGrepStyleCitation') },
       { id: 'bold-700', label: t('inspLiveGrepStyleBold') },
@@ -2018,18 +2617,31 @@ export class ContextualInspector {
     const onMouseUp = () => {
       if (!isDragging) return;
       isDragging = false;
+      this.activeScrubbers = Math.max(0, this.activeScrubbers - 1);
       document.body.style.cursor = '';
       window.removeEventListener('mousemove', onMouseMove);
       window.removeEventListener('mouseup', onMouseUp);
+      window.removeEventListener('blur', onMouseUp);
+      document.removeEventListener('visibilitychange', onVisibilityCancel);
+      if (this.pendingExternalRender && this.activeScrubbers === 0) {
+        this.pendingExternalRender = false;
+        this.render();
+      }
+    };
+    const onVisibilityCancel = () => {
+      if (document.hidden) onMouseUp();
     };
     lbl.addEventListener('mousedown', (e) => {
       if (e.button !== 0) return;
       isDragging = true;
+      this.activeScrubbers++;
       startX = e.clientX;
       startVal = parseScrubberValue(input.value) ?? lastVal;
       document.body.style.cursor = 'ew-resize';
       window.addEventListener('mousemove', onMouseMove);
       window.addEventListener('mouseup', onMouseUp);
+      window.addEventListener('blur', onMouseUp);
+      document.addEventListener('visibilitychange', onVisibilityCancel);
       e.preventDefault();
     });
 

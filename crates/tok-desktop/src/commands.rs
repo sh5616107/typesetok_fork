@@ -103,6 +103,12 @@ pub struct TypesetPayload {
     pub input_path: Option<String>,
     pub assets_from: Option<String>,
     pub with_preflight: Option<bool>,
+    pub incremental: Option<bool>,
+    pub modified_node_id: Option<tok_core::NodeId>,
+    /// Active 0-based viewport page index for filtering off-screen glyph arrays.
+    pub viewport_page: Option<usize>,
+    /// Number of pages around `viewport_page` to keep full glyph arrays for (default 3).
+    pub viewport_radius: Option<usize>,
     /// Export format id (`pdfx1a`, `pdfx4`, `pdf`) the print check is evaluated against.
     pub preflight_standard: Option<String>,
     /// Whether the print check assumes bleed (the export dialog's bleed switch).
@@ -120,6 +126,11 @@ pub struct RenderPdfOptions {
     /// First and last page to export (1-based, inclusive); both missing exports every page.
     pub page_from: Option<usize>,
     pub page_to: Option<usize>,
+    pub imposition_booklet: Option<bool>,
+    pub imposition_rtl: Option<bool>,
+    pub imposition_creep_pt: Option<f32>,
+    pub rendering_intent: Option<String>,
+    pub external_icc_base64: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -186,17 +197,42 @@ pub fn tok_read_settings(state: State<'_, AppState>) -> Result<BTreeMap<String, 
     Ok(guard.snapshot())
 }
 
+fn should_refresh_jumplist_key(key: &str) -> bool {
+    matches!(key, "tok_recent_projects" | "tok_language" | "language")
+}
+
+fn trigger_jumplist_refresh(snapshot: BTreeMap<String, String>, install_lang: Option<String>) {
+    crate::jumplist::refresh_jump_list_async(snapshot, install_lang);
+}
+
+fn validate_setting_entry(key: &str, value: &str) -> Result<(), String> {
+    match key {
+        "otzaria_bridge_url" if !value.trim().is_empty() => {
+            crate::otzaria::validate_bridge_url(value).map(|_| ())
+        }
+        "otzaria_portable_path" if !value.trim().is_empty() => {
+            crate::otzaria::validate_portable_exe_path(value).map(|_| ())
+        }
+        _ => Ok(()),
+    }
+}
+
 #[tauri::command]
 pub fn tok_set_setting(
     state: State<'_, AppState>,
     key: String,
     value: String,
 ) -> Result<SuccessResponse, String> {
+    validate_setting_entry(&key, &value)?;
     let mut guard = state
         .settings
         .lock()
         .map_err(|_| "Settings lock poisoned".to_string())?;
+    let should_refresh = should_refresh_jumplist_key(&key);
     guard.set(key, value)?;
+    if should_refresh {
+        trigger_jumplist_refresh(guard.snapshot(), state.install_language.clone());
+    }
     Ok(SuccessResponse { success: true })
 }
 
@@ -205,11 +241,18 @@ pub fn tok_set_settings(
     state: State<'_, AppState>,
     entries: BTreeMap<String, String>,
 ) -> Result<SuccessResponse, String> {
+    for (k, v) in &entries {
+        validate_setting_entry(k, v)?;
+    }
     let mut guard = state
         .settings
         .lock()
         .map_err(|_| "Settings lock poisoned".to_string())?;
+    let should_refresh = entries.keys().any(|k| should_refresh_jumplist_key(k));
     guard.set_many(entries)?;
+    if should_refresh {
+        trigger_jumplist_refresh(guard.snapshot(), state.install_language.clone());
+    }
     Ok(SuccessResponse { success: true })
 }
 
@@ -222,7 +265,11 @@ pub fn tok_remove_setting(
         .settings
         .lock()
         .map_err(|_| "Settings lock poisoned".to_string())?;
+    let should_refresh = should_refresh_jumplist_key(&key);
     guard.remove(&key)?;
+    if should_refresh {
+        trigger_jumplist_refresh(guard.snapshot(), state.install_language.clone());
+    }
     Ok(SuccessResponse { success: true })
 }
 
@@ -247,6 +294,11 @@ pub fn tok_get_projects_dir(state: State<'_, AppState>) -> Result<String, String
 #[tauri::command]
 pub fn tok_get_startup_file(state: State<'_, AppState>) -> Option<String> {
     state.startup_file.clone()
+}
+
+#[tauri::command]
+pub fn tok_get_startup_action(state: State<'_, AppState>) -> Option<String> {
+    state.startup_action.clone()
 }
 
 #[tauri::command]
@@ -334,7 +386,7 @@ pub async fn tok_show_open_dialog(
             .paths
             .lock()
             .map_err(|_| "PathPolicy lock poisoned".to_string())?;
-        guard.authorize_path(&path);
+        guard.authorize_dir(&path);
         Ok(Some(path.to_string_lossy().into_owned()))
     } else {
         Ok(None)
@@ -453,7 +505,7 @@ pub async fn tok_show_import_folder_dialog(
             .paths
             .lock()
             .map_err(|_| "PathPolicy lock poisoned".to_string())?;
-        guard.authorize_path(&path);
+        guard.authorize_dir(&path);
         Ok(Some(path.to_string_lossy().into_owned()))
     } else {
         Ok(None)
@@ -604,7 +656,7 @@ pub async fn tok_show_save_dialog(
             .paths
             .lock()
             .map_err(|_| "PathPolicy lock poisoned".to_string())?;
-        guard.authorize_path(&path);
+        guard.authorize_dir(&path);
         Ok(Some(path.to_string_lossy().into_owned()))
     } else {
         Ok(None)
@@ -692,6 +744,10 @@ pub async fn tok_typeset_document(
         return Err("Either document or inputPath must be provided for typesetting".to_string());
     }
     let with_preflight = payload.with_preflight.unwrap_or(true);
+    let incremental = payload.incremental.unwrap_or(true);
+    let modified_node_id = payload.modified_node_id;
+    let viewport_page = payload.viewport_page;
+    let viewport_radius = payload.viewport_radius.unwrap_or(3);
     let pf_req = PreflightRequest::from_ui_options(
         payload.preflight_standard.as_deref(),
         payload.preflight_bleed,
@@ -704,15 +760,30 @@ pub async fn tok_typeset_document(
             .lock()
             .map_err(|_| "WorkspaceSession lock poisoned".to_string())?;
         guard.set_preflight_request(pf_req);
-        let out = guard
-            .typeset_json_or_path(
+        let mut out = guard
+            .typeset_json_or_path_with_mode(
                 doc_json.as_deref(),
                 input_path.as_deref(),
                 fonts_dir.as_deref(),
                 assets_from.as_deref(),
                 with_preflight,
+                incremental,
+                modified_node_id,
             )
             .map_err(|e| e.to_string())?;
+        if let Some(center) = viewport_page {
+            let min_p = center.saturating_sub(viewport_radius);
+            let max_p = center.saturating_add(viewport_radius);
+            for (idx, page) in out.pages.iter_mut().enumerate() {
+                if idx < min_p || idx > max_p {
+                    for frame in &mut page.frames {
+                        for line in &mut frame.lines {
+                            line.glyphs.clear();
+                        }
+                    }
+                }
+            }
+        }
         let pages = serde_json::to_value(out.pages).map_err(|e| e.to_string())?;
         let preflight = out
             .preflight
@@ -753,6 +824,11 @@ pub async fn tok_render_pdf(
         None => None,
     };
     let opts = payload.options.unwrap_or_default();
+    let external_icc_bytes = opts.external_icc_base64.as_deref().and_then(|b64| {
+        base64::engine::general_purpose::STANDARD
+            .decode(b64.trim())
+            .ok()
+    });
     let req = PdfRenderRequest::from_ui_options(
         opts.format.as_deref(),
         opts.color_profile.as_deref(),
@@ -760,7 +836,14 @@ pub async fn tok_render_pdf(
         opts.crop_marks,
         opts.registration_marks,
     )
-    .with_page_range(opts.page_from, opts.page_to);
+    .with_page_range(opts.page_from, opts.page_to)
+    .with_prepress_options(
+        opts.imposition_booklet,
+        opts.imposition_rtl,
+        opts.imposition_creep_pt,
+        opts.rendering_intent.as_deref(),
+        external_icc_bytes,
+    );
     let session = Arc::clone(&state.session);
     let fonts_dir = optional_fonts_dir(&state.fonts_dir);
 
@@ -804,6 +887,11 @@ pub async fn tok_render_pdf_preview(
         None => None,
     };
     let opts = payload.options.unwrap_or_default();
+    let external_icc_bytes = opts.external_icc_base64.as_deref().and_then(|b64| {
+        base64::engine::general_purpose::STANDARD
+            .decode(b64.trim())
+            .ok()
+    });
     let req = PdfRenderRequest::from_ui_options(
         opts.format.as_deref(),
         opts.color_profile.as_deref(),
@@ -811,7 +899,14 @@ pub async fn tok_render_pdf_preview(
         opts.crop_marks,
         opts.registration_marks,
     )
-    .with_page_range(opts.page_from, opts.page_to);
+    .with_page_range(opts.page_from, opts.page_to)
+    .with_prepress_options(
+        opts.imposition_booklet,
+        opts.imposition_rtl,
+        opts.imposition_creep_pt,
+        opts.rendering_intent.as_deref(),
+        external_icc_bytes,
+    );
     let session = Arc::clone(&state.session);
     let fonts_dir = optional_fonts_dir(&state.fonts_dir);
 
@@ -832,10 +927,11 @@ pub async fn tok_render_pdf_preview(
     .await
     .map_err(|e| e.to_string())??;
 
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
     if let Ok(mut preview_guard) = state.latest_pdf_preview.lock() {
-        *preview_guard = Some(bytes.clone());
+        *preview_guard = Some(bytes);
     }
-    Ok(base64::engine::general_purpose::STANDARD.encode(&bytes))
+    Ok(encoded)
 }
 
 #[tauri::command]
@@ -1042,7 +1138,14 @@ pub async fn tok_read_import_file(
                 resolved.display()
             ));
         }
+        const MAX_IMPORT_FILE_BYTES: u64 = 128 * 1024 * 1024;
         let meta = fs::metadata(&resolved).map_err(|e| e.to_string())?;
+        if meta.len() > MAX_IMPORT_FILE_BYTES {
+            return Err(format!(
+                "Import file exceeds maximum allowed size of {} MB",
+                MAX_IMPORT_FILE_BYTES / (1024 * 1024)
+            ));
+        }
         let bytes = fs::read(&resolved).map_err(|e| e.to_string())?;
         let ext = resolved
             .extension()
@@ -1195,6 +1298,28 @@ pub fn tok_get_plugins(state: State<'_, AppState>) -> Result<Vec<LoadedPlugin>, 
 }
 
 #[tauri::command]
+pub fn tok_list_prepress_plugins(state: State<'_, AppState>) -> Result<Value, String> {
+    let session = state.session.lock().map_err(|e| e.to_string())?;
+    let list = session.plugin_host().list_plugins();
+    serde_json::to_value(list).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn tok_run_prepress_plugins(
+    state: State<'_, AppState>,
+    doc_json: Value,
+) -> Result<Value, String> {
+    let mut root: tok_core::model::DocumentRoot =
+        serde_json::from_value(doc_json).map_err(|e| e.to_string())?;
+    let session = state.session.lock().map_err(|e| e.to_string())?;
+    let txs = session.plugin_host().run_before_typeset(&mut root);
+    Ok(json!({
+        "document": root,
+        "transactionsCount": txs.len(),
+    }))
+}
+
+#[tauri::command]
 pub fn tok_reload_plugins(state: State<'_, AppState>) -> Result<Vec<LoadedPlugin>, String> {
     let guard = state
         .plugins
@@ -1292,6 +1417,58 @@ pub async fn tok_download_update(
     Ok(res)
 }
 
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdaterWindowTask {
+    pub download_url: String,
+    pub expected_sha256: Option<String>,
+    pub file_name: Option<String>,
+    pub file_size: Option<u64>,
+    pub latest_version: Option<String>,
+    pub theme: Option<String>,
+    pub direction: Option<String>,
+}
+
+#[tauri::command]
+pub fn tok_start_updater_window(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    task: UpdaterWindowTask,
+) -> Result<(), String> {
+    if !updater::is_safe_release_asset_url(&task.download_url) {
+        return Err("כתובת הורדה לא תקינה".to_string());
+    }
+    if app.get_webview_window("updater").is_none() {
+        let task_json = serde_json::to_string(&task).unwrap_or_else(|_| "{}".to_string());
+        let init_script = format!("window.__TOK_UPDATE_TASK__ = {task_json};");
+        let webview_data_dir = state.user_data_dir.join("EBWebView");
+        let _ = std::fs::create_dir_all(&webview_data_dir);
+
+        tauri::WebviewWindowBuilder::new(
+            &app,
+            "updater",
+            tauri::WebviewUrl::App("updater.html".into()),
+        )
+        .title("TypesetOK - עדכון תוכנה")
+        .inner_size(440.0, 210.0)
+        .resizable(false)
+        .maximizable(false)
+        .minimizable(false)
+        .decorations(false)
+        .shadow(true)
+        .center()
+        .visible(true)
+        .data_directory(webview_data_dir)
+        .initialization_script(&init_script)
+        .build()
+        .map_err(|e| e.to_string())?;
+    }
+    if let Some(main_win) = app.get_webview_window("main") {
+        let _ = main_win.destroy();
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub fn tok_apply_update(
     app: AppHandle,
@@ -1357,46 +1534,205 @@ pub async fn tok_scan_usb_updates(
     Ok(candidates)
 }
 
-#[tauri::command]
-pub fn tok_configure_heading_numbering(config: Value) -> Value {
-    json!({ "success": true, "config": config })
+fn parse_outline_config(val: Option<&Value>) -> tok_core::outline::OutlineNumberingConfig {
+    val.and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_else(|| {
+            tok_core::outline::OutlineNumberingConfig::torah_default(
+                tok_core::numbering::GematriaPunctuation::StandardPunctuation,
+            )
+        })
+}
+
+fn parse_node_id(val: Option<&Value>) -> Option<tok_core::id::NodeId> {
+    val.and_then(|v| serde_json::from_value(v.clone()).ok())
 }
 
 #[tauri::command]
-pub fn tok_reorder_heading(payload: Value) -> Value {
-    json!({ "success": true, "payload": payload })
+pub fn tok_configure_heading_numbering(
+    state: State<'_, AppState>,
+    config: Value,
+) -> Result<Value, String> {
+    let cfg = parse_outline_config(Some(&config));
+    let mut session = state.session.lock().map_err(|e| e.to_string())?;
+    if session.document().is_some() {
+        let updated = session
+            .mutate_outline(|outline| {
+                outline.recalculate_numbers(&cfg);
+                outline.clone()
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(json!({ "success": true, "config": cfg, "outline": updated }))
+    } else {
+        Ok(json!({ "success": true, "config": cfg }))
+    }
 }
 
 #[tauri::command]
-pub fn tok_insert_heading(payload: Value) -> Value {
-    json!({ "success": true, "payload": payload })
+pub fn tok_reorder_heading(state: State<'_, AppState>, payload: Value) -> Result<Value, String> {
+    let node_id = parse_node_id(payload.get("nodeId").or_else(|| payload.get("node_id")))
+        .ok_or_else(|| "Missing or invalid nodeId".to_string())?;
+    let new_parent_id = parse_node_id(
+        payload
+            .get("newParentId")
+            .or_else(|| payload.get("new_parent_id")),
+    );
+    let new_index = payload
+        .get("newIndex")
+        .or_else(|| payload.get("new_index"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as usize;
+    let cfg = parse_outline_config(payload.get("config"));
+
+    let mut session = state.session.lock().map_err(|e| e.to_string())?;
+    if let Some(outline_val) = payload.get("outline") {
+        let mut outline: tok_core::outline::DocumentOutline =
+            serde_json::from_value(outline_val.clone()).map_err(|e| e.to_string())?;
+        let reordered = outline.reorder_node(node_id, new_parent_id, new_index, Some(&cfg));
+        return Ok(json!({ "success": reordered, "outline": outline }));
+    }
+
+    let (reordered, updated) = session
+        .mutate_outline(|outline| {
+            let ok = outline.reorder_node(node_id, new_parent_id, new_index, Some(&cfg));
+            (ok, outline.clone())
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(json!({ "success": reordered, "outline": updated }))
 }
 
 #[tauri::command]
-pub fn tok_delete_heading(payload: Value) -> Value {
-    json!({ "success": true, "payload": payload })
+pub fn tok_insert_heading(state: State<'_, AppState>, payload: Value) -> Result<Value, String> {
+    let parent_id = parse_node_id(payload.get("parentId").or_else(|| payload.get("parent_id")));
+    let index = payload
+        .get("index")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(usize::MAX as u64) as usize;
+    let title = payload
+        .get("title")
+        .and_then(|v| v.as_str())
+        .unwrap_or("כותרת חדשה")
+        .to_string();
+    let level: tok_core::outline::HierarchyLevel = payload
+        .get("level")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or(tok_core::outline::HierarchyLevel::Chapter);
+    let target_para_id = parse_node_id(
+        payload
+            .get("targetParagraphId")
+            .or_else(|| payload.get("target_paragraph_id")),
+    );
+    let cfg = parse_outline_config(payload.get("config"));
+
+    let mut node = tok_core::outline::DocumentHierarchyNode::new(level, title);
+    if let Some(pid) = target_para_id {
+        node = node.with_target_paragraph(pid);
+    }
+    let node_id = node.id;
+
+    if let Some(outline_val) = payload.get("outline") {
+        let mut outline: tok_core::outline::DocumentOutline =
+            serde_json::from_value(outline_val.clone()).map_err(|e| e.to_string())?;
+        outline.insert_node(parent_id, index, node, Some(&cfg));
+        return Ok(json!({ "success": true, "nodeId": node_id, "outline": outline }));
+    }
+
+    let mut session = state.session.lock().map_err(|e| e.to_string())?;
+    let updated = session
+        .mutate_outline(|outline| {
+            outline.insert_node(parent_id, index, node, Some(&cfg));
+            outline.clone()
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(json!({ "success": true, "nodeId": node_id, "outline": updated }))
 }
 
 #[tauri::command]
-pub fn tok_recalculate_heading_numbers(payload: Option<Value>) -> Value {
-    json!({ "success": true, "payload": payload })
+pub fn tok_delete_heading(state: State<'_, AppState>, payload: Value) -> Result<Value, String> {
+    let node_id = parse_node_id(payload.get("nodeId").or_else(|| payload.get("node_id")))
+        .ok_or_else(|| "Missing or invalid nodeId".to_string())?;
+    let cfg = parse_outline_config(payload.get("config"));
+
+    if let Some(outline_val) = payload.get("outline") {
+        let mut outline: tok_core::outline::DocumentOutline =
+            serde_json::from_value(outline_val.clone()).map_err(|e| e.to_string())?;
+        let removed = outline.remove_node(node_id, Some(&cfg)).is_some();
+        return Ok(json!({ "success": removed, "outline": outline }));
+    }
+
+    let mut session = state.session.lock().map_err(|e| e.to_string())?;
+    let (removed, updated) = session
+        .mutate_outline(|outline| {
+            let ok = outline.remove_node(node_id, Some(&cfg)).is_some();
+            (ok, outline.clone())
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(json!({ "success": removed, "outline": updated }))
 }
 
 #[tauri::command]
-pub fn tok_send_command(cmd: Value) -> Value {
-    json!({ "success": true, "cmd": cmd })
+pub fn tok_recalculate_heading_numbers(
+    state: State<'_, AppState>,
+    payload: Option<Value>,
+) -> Result<Value, String> {
+    let cfg = parse_outline_config(payload.as_ref().and_then(|p| p.get("config")));
+    if let Some(outline_val) = payload.as_ref().and_then(|p| p.get("outline")) {
+        let mut outline: tok_core::outline::DocumentOutline =
+            serde_json::from_value(outline_val.clone()).map_err(|e| e.to_string())?;
+        outline.recalculate_numbers(&cfg);
+        return Ok(json!({ "success": true, "outline": outline }));
+    }
+
+    let mut session = state.session.lock().map_err(|e| e.to_string())?;
+    if session.document().is_some() {
+        let updated = session
+            .mutate_outline(|outline| {
+                outline.recalculate_numbers(&cfg);
+                outline.clone()
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(json!({ "success": true, "outline": updated }))
+    } else {
+        Ok(json!({ "success": true }))
+    }
+}
+
+#[tauri::command]
+pub fn tok_send_command(state: State<'_, AppState>, cmd: Value) -> Result<Value, String> {
+    let cmd_name = cmd
+        .get("type")
+        .or_else(|| cmd.get("cmd"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    match cmd_name {
+        "clear_cache" | "ClearCache" => {
+            let mut session = state.session.lock().map_err(|e| e.to_string())?;
+            session.clear_cache();
+            Ok(json!({ "success": true, "handled": true, "cmd": cmd_name }))
+        }
+        "recalculate_outline" | "RecalculateOutline" => {
+            tok_recalculate_heading_numbers(state, cmd.get("payload").cloned())
+        }
+        "mark_dirty" | "SetDirty" => {
+            let dirty = cmd.get("dirty").and_then(|v| v.as_bool()).unwrap_or(true);
+            state.is_dirty.store(dirty, Ordering::SeqCst);
+            Ok(json!({ "success": true, "handled": true, "dirty": dirty }))
+        }
+        _ => Err(format!("Unsupported session command: '{cmd_name}'")),
+    }
 }
 
 #[tauri::command]
 pub async fn analyze_page_layout(
+    state: State<'_, AppState>,
     file_path: String,
     start_page: Option<usize>,
     end_page: Option<usize>,
 ) -> Result<Value, String> {
+    let resolved = authorize_read_path(&state, &file_path)?;
     let start = start_page.unwrap_or(1).max(1);
     let end = end_page.unwrap_or(10).max(start);
     tauri::async_runtime::spawn_blocking(move || {
-        tok_engine_service::recommend_layout_from_file(&file_path, start, end)
+        tok_engine_service::recommend_layout_from_file(&resolved, start, end)
             .map_err(|e| e.to_string())
             .and_then(|rec| serde_json::to_value(rec).map_err(|e| e.to_string()))
     })
@@ -1484,7 +1820,8 @@ pub fn tok_insert_toc_section(
 ) -> Result<Value, String> {
     let mut root: tok_core::model::DocumentRoot =
         serde_json::from_value(doc_json.take()).map_err(|e| e.to_string())?;
-    let entries = tok_engine_service::toc_service::insert_toc_section(&mut root, &config, insert_index);
+    let entries =
+        tok_engine_service::toc_service::insert_toc_section(&mut root, &config, insert_index);
     let document = serde_json::to_value(root).map_err(|e| e.to_string())?;
     Ok(serde_json::json!({ "document": document, "entries": entries }))
 }
@@ -1549,14 +1886,6 @@ pub fn tok_import_local_ornament(
         .join("ornaments");
     tok_engine_service::ornaments_lib::import_local_ornament(&resolved, &ornaments_dir)
         .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-pub fn tok_import_docx_enhanced(
-    input: tok_engine_service::docx_import::DocxImportInput,
-) -> Result<Value, String> {
-    let root = tok_engine_service::docx_import::import_docx_to_document(&input);
-    serde_json::to_value(root).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1887,4 +2216,123 @@ pub async fn tok_run_offline_ocr(
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApplyTransactionPayload {
+    pub transaction: tok_core::transaction::CompoundTransaction,
+    #[serde(default)]
+    pub coalesce: bool,
+    #[serde(default)]
+    pub retypeset: bool,
+    pub viewport_page: Option<usize>,
+    pub viewport_radius: Option<usize>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TransactionResult {
+    pub success: bool,
+    pub can_undo: bool,
+    pub can_redo: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pages: Option<Value>,
+}
+
+#[tauri::command]
+pub async fn tok_apply_transaction(
+    state: State<'_, AppState>,
+    payload: ApplyTransactionPayload,
+) -> Result<TransactionResult, String> {
+    let session = Arc::clone(&state.session);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut guard = session
+            .lock()
+            .map_err(|_| "WorkspaceSession lock poisoned".to_string())?;
+        let modified_id = guard
+            .apply_transaction(payload.transaction, payload.coalesce)
+            .map_err(|e| e.to_string())?;
+        let pages = if payload.retypeset {
+            if let Some(root) = guard.document().map(|d| d.root().clone()) {
+                let (arc_pages, _) = guard.typeset_incremental(&root, modified_id);
+                let mut raw_pages: Vec<tok_typeset::geometry::PageLayoutBox> =
+                    arc_pages.iter().map(|p| (**p).clone()).collect();
+                if let Some(center) = payload.viewport_page {
+                    let radius = payload.viewport_radius.unwrap_or(3);
+                    let min_p = center.saturating_sub(radius);
+                    let max_p = center.saturating_add(radius);
+                    for (idx, page) in raw_pages.iter_mut().enumerate() {
+                        if idx < min_p || idx > max_p {
+                            for frame in &mut page.frames {
+                                for line in &mut frame.lines {
+                                    line.glyphs.clear();
+                                }
+                            }
+                        }
+                    }
+                }
+                Some(serde_json::to_value(raw_pages).map_err(|e| e.to_string())?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        Ok(TransactionResult {
+            success: true,
+            can_undo: guard.can_undo(),
+            can_redo: guard.can_redo(),
+            pages,
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn tok_undo(state: State<'_, AppState>) -> Result<TransactionResult, String> {
+    let session = Arc::clone(&state.session);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut guard = session
+            .lock()
+            .map_err(|_| "WorkspaceSession lock poisoned".to_string())?;
+        let applied = guard.undo().map_err(|e| e.to_string())?;
+        Ok(TransactionResult {
+            success: applied,
+            can_undo: guard.can_undo(),
+            can_redo: guard.can_redo(),
+            pages: None,
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn tok_redo(state: State<'_, AppState>) -> Result<TransactionResult, String> {
+    let session = Arc::clone(&state.session);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut guard = session
+            .lock()
+            .map_err(|_| "WorkspaceSession lock poisoned".to_string())?;
+        let applied = guard.redo().map_err(|e| e.to_string())?;
+        Ok(TransactionResult {
+            success: applied,
+            can_undo: guard.can_undo(),
+            can_redo: guard.can_redo(),
+            pages: None,
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn tok_can_undo_redo(state: State<'_, AppState>) -> Result<(bool, bool), String> {
+    let session = Arc::clone(&state.session);
+    let guard = session
+        .lock()
+        .map_err(|_| "WorkspaceSession lock poisoned".to_string())?;
+    Ok((guard.can_undo(), guard.can_redo()))
 }

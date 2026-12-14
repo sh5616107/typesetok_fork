@@ -1,9 +1,9 @@
-import { t, tf, i18n } from '../i18n';
+import { t, i18n } from '../i18n';
 import { el, iconButton, button, appIcon } from '../ui';
 import { ModalController } from './ModalController';
 import { fillAppVersion } from '../appInfo';
 import { getHostBridge } from '../platform/hostBridge.js';
-import { MAIN_DEVELOPER, CONTRIBUTORS, Contributor } from '../contributors.generated';
+import { MAIN_DEVELOPER, CONTRIBUTORS } from '../contributors.generated';
 
 export interface AboutModalCallbacks {
   onClose: () => void;
@@ -28,18 +28,6 @@ function openExternalUrl(url: string): void {
   Promise.resolve(host.openExternal(url)).catch((e: any) => {
     console.warn('[ABOUT] openExternal failed:', e?.message ?? e);
   });
-}
-
-/** Profile picture (embedded data: URI) or, when there is none, a round badge with the first letter. */
-function avatarEl(c: Contributor, size: number): HTMLElement {
-  const round = `width:${size}px;height:${size}px;border-radius:50%;flex:none;`;
-  if (c.avatar.startsWith('data:image/')) {
-    return el('img', undefined, { src: c.avatar, alt: '', width: String(size), height: String(size), style: `${round}object-fit:cover;background:var(--tok-bg-surface-2);` });
-  }
-  return el('span', undefined, {
-    'aria-hidden': 'true',
-    style: `${round}display:flex;align-items:center;justify-content:center;font-weight:700;font-size:${Math.round(size * 0.42)}px;background:var(--tok-accent-soft);color:var(--tok-accent-text);`
-  }, (c.name || c.login).charAt(0).toUpperCase());
 }
 
 export class AboutModal {
@@ -85,8 +73,6 @@ export class AboutModal {
     this.element.dir = i18n.getDirection();
 
     const card = el('div', 'tok-dialog tok-about-card');
-    card.style.width = '680px';
-    card.style.maxHeight = '88vh';
 
     // Header
     const head = el('div', 'tok-dialog-head');
@@ -98,70 +84,69 @@ export class AboutModal {
     card.appendChild(head);
 
     // Scrollable Body
-    const body = el('div', 'tok-about-body', {
-      style: 'flex:1;overflow-y:auto;padding:24px 28px;display:flex;flex-direction:column;gap:20px;'
-    });
+    const body = el('div', 'tok-about-body');
 
     // 1. Hero brand banner
-    const hero = el('div', 'tok-card', {
-      style: 'align-self:stretch;display:flex;align-items:center;gap:18px;padding:18px 20px;background:var(--tok-bg-surface-2);border-radius:12px;'
-    });
+    const hero = el('div', 'tok-card tok-about-hero');
     const brandMark = appIcon(56, 32);
-    brandMark.style.borderRadius = '14px';
-    brandMark.style.boxShadow = '0 3px 10px rgba(30,74,158,0.25)';
+    brandMark.classList.add('tok-about-brand-icon');
     hero.appendChild(brandMark);
 
-    const heroDetails = el('div', undefined, { style: 'display:flex;flex-direction:column;gap:4px;flex:1;' });
-    const titleRow = el('div', undefined, { style: 'display:flex;align-items:center;gap:10px;flex-wrap:wrap;' });
-    titleRow.appendChild(el('h1', undefined, { style: 'font-size:20px;font-weight:800;letter-spacing:-0.02em;' }, 'TypesetOK (TOK)'));
+    const heroDetails = el('div', 'tok-about-hero-details');
+    const titleRow = el('div', 'tok-about-title-row');
+    titleRow.appendChild(el('h1', 'tok-about-title', undefined, 'TypesetOK (TOK)'));
     const verBadge = el('span', 'tok-badge tok-badge-success', { dir: 'ltr' }, 'Stable');
     verBadge.setAttribute('data-app-version', '');
     fillAppVersion(verBadge, (v) => `v${v} Stable`);
     titleRow.appendChild(verBadge);
     heroDetails.appendChild(titleRow);
-    heroDetails.appendChild(el('p', undefined, {
-      style: 'font-size:14px;color:var(--tok-text-secondary);line-height:1.5;'
-    }, t('aboutAppDesc')));
+    heroDetails.appendChild(el('p', 'tok-about-desc', undefined, t('aboutAppDesc')));
     hero.appendChild(heroDetails);
     body.appendChild(hero);
 
-    // 2. Main developer
-    const dev = el('div', 'tok-card', { style: 'align-self:stretch;display:flex;align-items:center;gap:18px;padding:20px 22px;' });
-    dev.appendChild(avatarEl(MAIN_DEVELOPER, 76));
-    const devText = el('div', undefined, { style: 'display:flex;flex-direction:column;gap:3px;flex:1;min-width:0;text-align:start;' });
-    devText.appendChild(el('span', undefined, { style: 'font-size:12px;color:var(--tok-text-muted);' }, t('aboutDevelopedBy')));
-    devText.appendChild(el('h2', undefined, { style: 'font-size:20px;font-weight:700;' }, t('aboutMainDevName')));
-    devText.appendChild(el('p', undefined, { style: 'font-size:14px;color:var(--tok-text-secondary);line-height:1.5;' }, t('aboutMainDevBio')));
+    // 2. Software details & mission
+    const infoCard = el('div', 'tok-card tok-about-info');
+    infoCard.appendChild(el('h2', undefined, undefined, t('aboutSoftwareTitle')));
+    infoCard.appendChild(el('p', undefined, undefined, t('aboutSoftwareDetails')));
+    const standBox = el('div', 'tok-about-stand', undefined, t('aboutYeshivaStand'));
+    infoCard.appendChild(standBox);
+    body.appendChild(infoCard);
+
+    // 3. Credits: developer (modest, no avatar) & contributors
+    const credits = el('div', 'tok-card tok-about-credits');
+
+    const devRow = el('div', 'tok-about-dev');
+    devRow.appendChild(el('span', 'tok-about-dev-label', undefined, `${t('aboutDevelopedBy')}: `));
     const devUrl = safeProfileUrl(MAIN_DEVELOPER.url);
     if (devUrl) {
-      const link = button(t('aboutProfileLink'), {
-        className: 'tok-btn tok-btn-sm',
-        icon: 'brand',
-        attrs: { 'data-focus-key': 'main-dev' },
-        onClick: () => openExternalUrl(devUrl)
+      const devLink = el('a', 'tok-about-link', {
+        href: devUrl,
+        title: `${t('aboutMainDevName')} (@${MAIN_DEVELOPER.login})`,
+        'data-focus-key': 'main-dev'
+      }, t('aboutMainDevName'));
+      devLink.addEventListener('click', (e) => {
+        e.preventDefault();
+        openExternalUrl(devUrl);
       });
-      link.style.alignSelf = 'flex-start';
-      link.style.marginTop = '6px';
-      devText.appendChild(link);
+      devRow.appendChild(devLink);
+    } else {
+      devRow.appendChild(el('span', 'tok-about-dev-name', undefined, t('aboutMainDevName')));
     }
-    dev.appendChild(devText);
-    body.appendChild(dev);
+    credits.appendChild(devRow);
 
-    // 3. Other contributors (subtle embedded links, no avatars)
     const people = CONTRIBUTORS.filter((c) => safeProfileUrl(c.url));
     if (people.length > 0) {
-      const thanks = el('div', undefined, { style: 'align-self:stretch;display:flex;flex-direction:column;gap:6px;padding:2px 4px;text-align:start;' });
-      thanks.appendChild(el('span', undefined, { style: 'font-size:13px;font-weight:700;color:var(--tok-text-primary);' }, t('aboutThanksTitle')));
-      thanks.appendChild(el('span', undefined, { style: 'font-size:12px;color:var(--tok-text-muted);' }, t('aboutThanksSub')));
-      const list = el('div', undefined, { style: 'display:flex;flex-wrap:wrap;align-items:center;gap:6px 14px;margin-top:2px;' });
+      const thanks = el('div', 'tok-about-thanks');
+      thanks.appendChild(el('span', 'tok-about-thanks-title', undefined, t('aboutThanksTitle')));
+      thanks.appendChild(el('span', 'tok-about-thanks-sub', undefined, t('aboutThanksSub')));
+      const list = el('div', 'tok-about-contrib-list');
       for (const c of people) {
         const url = safeProfileUrl(c.url)!;
         const displayName = (i18n.getLanguage() === 'en' && c.nameEn) ? c.nameEn : (c.name || c.login);
-        const link = el('a', undefined, {
+        const link = el('a', 'tok-about-link', {
           href: url,
           title: `${displayName} (@${c.login})`,
-          'data-focus-key': `contrib-${c.login}`,
-          style: 'font-size:13px;color:var(--tok-text-secondary);text-decoration:underline;text-underline-offset:3px;text-decoration-color:var(--tok-border-strong, rgba(128,128,128,0.4));cursor:pointer;'
+          'data-focus-key': `contrib-${c.login}`
         }, displayName);
         link.addEventListener('click', (e) => {
           e.preventDefault();
@@ -170,8 +155,9 @@ export class AboutModal {
         list.appendChild(link);
       }
       thanks.appendChild(list);
-      body.appendChild(thanks);
+      credits.appendChild(thanks);
     }
+    body.appendChild(credits);
 
     card.appendChild(body);
 

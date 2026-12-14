@@ -11,6 +11,7 @@ const FOCUSABLE =
   'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
 let titleSeq = 0;
+const openModalStack: ModalController[] = [];
 
 export class ModalController {
   private previousFocus: HTMLElement | null = null;
@@ -19,15 +20,26 @@ export class ModalController {
   constructor(
     private readonly overlay: HTMLElement,
     private readonly requestClose: () => void,
-    options: { closeOnBackdrop?: boolean } = {}
+    options: { closeOnBackdrop?: boolean; docked?: boolean } = {}
   ) {
     overlay.setAttribute('role', 'dialog');
-    overlay.setAttribute('aria-modal', 'true');
+    overlay.setAttribute('aria-modal', options.docked ? 'false' : 'true');
+    if (options.docked) {
+      overlay.classList.add('tok-docked-overlay');
+      overlay.style.pointerEvents = 'none';
+      overlay.style.background = 'transparent';
+      overlay.style.backdropFilter = 'none';
+      overlay.style.justifyContent = 'flex-end';
+      overlay.style.alignItems = 'stretch';
+      overlay.style.padding = '0';
+    }
 
     // Listen on the document: after a re-render the focused node may be gone and
     // events would then originate from <body>, outside the overlay.
     document.addEventListener('keydown', (e) => {
       if (!this.open || e.defaultPrevented) return;
+      if (openModalStack[openModalStack.length - 1] !== this) return;
+      if (typeof document !== 'undefined' && document.querySelector('.tok-confirm-overlay, .tok-context-menu')) return;
       if (e.key === 'Escape') {
         e.preventDefault();
         this.requestClose();
@@ -54,6 +66,23 @@ export class ModalController {
       this.previousFocus = active instanceof HTMLElement && active !== document.body ? active : null;
     }
     this.open = true;
+    const existingIdx = openModalStack.indexOf(this);
+    if (existingIdx !== -1) openModalStack.splice(existingIdx, 1);
+    openModalStack.push(this);
+    if (this.overlay.classList.contains('tok-docked-overlay')) {
+      const dialog = this.overlay.querySelector<HTMLElement>('.tok-dialog');
+      if (dialog) {
+        dialog.style.pointerEvents = 'auto';
+        dialog.style.height = '100%';
+        dialog.style.maxHeight = '100vh';
+        dialog.style.width = '400px';
+        dialog.style.maxWidth = '42vw';
+        dialog.style.margin = '0';
+        dialog.style.borderRadius = '0';
+        dialog.style.overflowY = 'auto';
+        dialog.style.boxShadow = '-4px 0 20px rgba(15, 23, 42, 0.14)';
+      }
+    }
     if (!this.overlay.contains(document.activeElement)) this.focusFirst();
   }
 
@@ -61,6 +90,8 @@ export class ModalController {
   public closed(): void {
     if (!this.open) return;
     this.open = false;
+    const existingIdx = openModalStack.indexOf(this);
+    if (existingIdx !== -1) openModalStack.splice(existingIdx, 1);
     const prev = this.previousFocus;
     this.previousFocus = null;
     if (prev && prev.isConnected) prev.focus();

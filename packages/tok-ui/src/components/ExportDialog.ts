@@ -2,6 +2,7 @@ import { t, tf, i18n } from '../i18n';
 import type { PreflightReport } from '../engine/typesetBridge';
 import { el, iconButton, button, switchRow, segmented, group, selectField } from '../ui';
 import { ModalController } from './ModalController';
+import { confirmDialog } from './ConfirmDialog';
 import { getHostBridge } from '../platform/hostBridge.js';
 
 export type ExportFormat = 'pdfx1a' | 'pdfx4' | 'pdf';
@@ -16,6 +17,10 @@ export interface ExportOptions {
   cropMarks: boolean;
   registrationMarks: boolean;
   colorProfile: 'fogra39' | 'fogra51' | 'iso-coated-v2' | 'gracol' | 'swop';
+  impositionBooklet?: boolean;
+  impositionRtl?: boolean;
+  renderingIntent?: 'perceptual' | 'relative-colorimetric' | 'saturation' | 'absolute-colorimetric';
+  softProofEnabled?: boolean;
   fileName: string;
 }
 
@@ -158,12 +163,10 @@ export class ExportDialog {
   private renderContent(): void {
     this.element.innerHTML = '';
     this.element.dir = i18n.getDirection();
+    const isEn = i18n.getLanguage() === 'en';
     const o = this.options;
 
-    const card = el('div', 'tok-dialog');
-    card.style.width = '920px';
-    card.style.maxWidth = '96vw';
-    card.style.maxHeight = '92vh';
+    const card = el('div', 'tok-dialog tok-export-card');
 
     // Header
     const head = el('div', 'tok-dialog-head');
@@ -253,6 +256,25 @@ export class ExportDialog {
     ], o.colorProfile, (v) => (o.colorProfile = v as ExportOptions['colorProfile']), { 'data-focus-key': 'profile', disabled: o.format === 'pdf' })));
     form.appendChild(two);
 
+    // Prepress advanced: 2-up Booklet Imposition, Rendering Intent & CMYK Soft Proofing
+    const prepressAdv = el('div', undefined, { style: 'display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;align-items:start' });
+    const impBox = el('div', undefined, { style: 'display:flex;flex-direction:column;gap:2px' });
+    impBox.appendChild(switchRow(isEn ? '2-up Booklet Imposition' : 'עימוד חוברת 2-up (Imposition)', Boolean(o.impositionBooklet), (v) => {
+      o.impositionBooklet = v;
+      if (v && o.impositionRtl === undefined) o.impositionRtl = true;
+    }));
+    impBox.appendChild(switchRow(isEn ? 'CMYK Soft Proof Preview' : 'הדמיית צבעי דפוס (Soft Proof)', Boolean(o.softProofEnabled), (v) => {
+      o.softProofEnabled = v;
+    }));
+    prepressAdv.appendChild(group(isEn ? 'Imposition & Proofing' : 'אימפוזיציה והגהה', impBox));
+    prepressAdv.appendChild(group(isEn ? 'Rendering Intent' : 'כוונת עיבוד צבע (ICC Intent)', selectField(isEn ? 'Rendering Intent' : 'כוונת עיבוד צבע', [
+      { value: 'relative-colorimetric', label: isEn ? 'Relative Colorimetric' : 'יחסי מדויק (Relative)' },
+      { value: 'perceptual', label: isEn ? 'Perceptual' : 'תפיסתי (Perceptual)' },
+      { value: 'saturation', label: isEn ? 'Saturation' : 'רוויה (Saturation)' },
+      { value: 'absolute-colorimetric', label: isEn ? 'Absolute Colorimetric' : 'מוחלט (Absolute)' }
+    ], o.renderingIntent || 'relative-colorimetric', (v) => (o.renderingIntent = v as ExportOptions['renderingIntent']))));
+    form.appendChild(prepressAdv);
+
     // File name and folder (the projects folder unless another one is chosen).
     const fileBox = el('div', undefined, { style: 'display:flex;flex-direction:column;gap:6px' });
     const nameWrap = el('div', undefined, { style: 'display:flex;align-items:center;gap:6px' });
@@ -262,24 +284,26 @@ export class ExportDialog {
     nameInput.style.minWidth = '0';
     nameInput.addEventListener('input', () => (o.fileName = nameInput.value));
     nameWrap.appendChild(nameInput);
-    nameWrap.appendChild(button(t('exportBrowse'), {
-      className: 'tok-btn tok-btn-sm',
-      icon: 'folder',
-      attrs: { 'data-focus-key': 'browse-export-file', title: t('exportChooseLocation') },
-      onClick: async () => {
-        const host = getHostBridge();
-        if (!host.has('showSaveDialog')) return;
-        const path = await host.showSaveDialog({
-          defaultPath: joinPath(this.saveDir, o.fileName.trim() || defaultExportFileName(this.context.documentTitle)),
-          filters: [{ name: 'PDF Document', extensions: ['pdf'] }]
-        });
-        if (path) {
-          this.saveDir = dirName(path) || this.saveDir;
-          o.fileName = baseName(path);
-          this.render();
+    if (getHostBridge().has('showSaveDialog')) {
+      nameWrap.appendChild(button(t('exportBrowse'), {
+        className: 'tok-btn tok-btn-sm',
+        icon: 'folder',
+        attrs: { 'data-focus-key': 'browse-export-file', title: t('exportChooseLocation') },
+        onClick: async () => {
+          const host = getHostBridge();
+          if (!host.has('showSaveDialog')) return;
+          const path = await host.showSaveDialog({
+            defaultPath: joinPath(this.saveDir, o.fileName.trim() || defaultExportFileName(this.context.documentTitle)),
+            filters: [{ name: 'PDF Document', extensions: ['pdf'] }]
+          });
+          if (path) {
+            this.saveDir = dirName(path) || this.saveDir;
+            o.fileName = baseName(path);
+            this.render();
+          }
         }
-      }
-    }));
+      }));
+    }
     fileBox.appendChild(nameWrap);
     if (this.saveDir) {
       fileBox.appendChild(el('span', undefined, {
@@ -293,7 +317,6 @@ export class ExportDialog {
 
     // ---- Real page preview and a short print check ----
     const side = el('aside', 'tok-export-side', { 'aria-label': t('exportCheckAria') });
-    side.style.width = '340px';
     const preview = el('div', 'tok-export-preview', { role: 'img', 'aria-label': `${t('exportPreview')}: ${this.context.spreadLabels.join(' – ')}` });
     preview.appendChild(this.buildPagePreview());
     side.appendChild(preview);
@@ -321,7 +344,17 @@ export class ExportDialog {
       className: 'tok-btn tok-btn-primary',
       icon: 'export',
       attrs: { 'data-focus-key': 'export' },
-      onClick: () => {
+      onClick: async () => {
+        if (this.context.preflightStatus === 'error') {
+          const proceed = await confirmDialog({
+            title: t('statusPreflightErrors'),
+            message: 'בדיקת הדפוס (Preflight) מצאה שגיאות במסמך. האם לייצא ל-PDF בכל זאת?',
+            confirmLabel: t('exportGo'),
+            cancelLabel: t('exportCancel'),
+            danger: true
+          });
+          if (!proceed) return;
+        }
         const path = this.outputPath();
         this.hide();
         this.callbacks.onExport({ ...o, fileName: path });

@@ -180,7 +180,7 @@ impl DynamicFootnotePaginator {
         let total_gaps = (num_cols - 1) as f32 * gap;
         let col_width = (allocated_width - total_gaps).max(10.0) / num_cols as f32;
 
-        let mut placed = Vec::new();
+        let mut placed: Vec<LineBox> = Vec::new();
         let mut idx = 0;
         let mut max_col_h: f32 = 0.0;
 
@@ -211,6 +211,23 @@ impl DynamicFootnotePaginator {
                     0.0
                 };
                 if curr_y + gap_above + line.height > allocated_height && curr_y > 0.0 {
+                    // Widow/orphan guard in multi-column footnote bands: avoid leaving a 1-line orphan
+                    let orphans_min = (config.orphan_control as usize).max(1);
+                    if orphans_min > 1 {
+                        let same_para_placed = placed
+                            .iter()
+                            .rev()
+                            .take_while(|pl| {
+                                pl.paragraph_id == line.paragraph_id && line.paragraph_id.is_some()
+                            })
+                            .count();
+                        if same_para_placed > 0 && same_para_placed < orphans_min {
+                            for _ in 0..same_para_placed {
+                                placed.pop();
+                                idx -= 1;
+                            }
+                        }
+                    }
                     break;
                 }
                 curr_y += gap_above;
@@ -244,7 +261,72 @@ impl DynamicFootnotePaginator {
             has_carry_over,
         }
     }
+}
 
+/// Anchor-coupled two-pass footnote solver ensuring every footnote reference on page `P`
+/// receives at least the start of its footnote on page `P` via fixed-point iteration.
+pub struct AnchorCoupledFootnoteSolver;
+
+impl AnchorCoupledFootnoteSolver {
+    pub fn solve_page_demand(
+        main_lines: &[LineBox],
+        footnote_lines_by_para: &[(tok_core::id::NodeId, Vec<LineBox>)],
+        content_height: f32,
+        config: &FootnotePaginatorConfig,
+    ) -> (usize, Vec<LineBox>) {
+        let mut main_count = main_lines.len();
+        let max_fn_h = (content_height * config.max_height_ratio).max(config.min_band_height_pt);
+        let mut collected_fn: Vec<LineBox> = Vec::new();
+
+        for _pass in 0..4 {
+            let mut active_pids: Vec<tok_core::id::NodeId> = Vec::new();
+            let mut acc_h = 0.0_f32;
+            let mut fit_main = 0usize;
+            for (idx, line) in main_lines.iter().take(main_count).enumerate() {
+                if acc_h + line.height > content_height && idx > 0 {
+                    break;
+                }
+                acc_h += line.height;
+                fit_main = idx + 1;
+                if let Some(pid) = line.paragraph_id {
+                    if !active_pids.contains(&pid) {
+                        active_pids.push(pid);
+                    }
+                }
+            }
+            collected_fn.clear();
+            for (pid, fn_lines) in footnote_lines_by_para {
+                if active_pids.contains(pid) {
+                    collected_fn.extend(fn_lines.iter().cloned());
+                }
+            }
+            let fn_h = DynamicFootnotePaginator::calculate_target_height(
+                &collected_fn,
+                content_height,
+                config,
+            )
+            .unwrap_or(0.0)
+            .min(max_fn_h);
+            let avail_main_h = (content_height - fn_h).max(20.0);
+            let mut new_main_count = 0usize;
+            let mut h = 0.0_f32;
+            for line in main_lines.iter().take(fit_main) {
+                if h + line.height > avail_main_h && new_main_count > 0 {
+                    break;
+                }
+                h += line.height;
+                new_main_count += 1;
+            }
+            if new_main_count == main_count {
+                break;
+            }
+            main_count = new_main_count;
+        }
+        (main_count, collected_fn)
+    }
+}
+
+impl DynamicFootnotePaginator {
     /// Slices lines to fit within the actual allocated height granted by `GeometricConstraintSolver`.
     /// Positions lines vertically within the apparatus band and indicates whether remaining lines
     /// must carry over to the next page.
@@ -262,7 +344,7 @@ impl DynamicFootnotePaginator {
             };
         }
 
-        let mut placed = Vec::new();
+        let mut placed: Vec<LineBox> = Vec::new();
         let mut curr_y = 0.0;
         let mut idx = 0;
         let mut prev_pid = None;

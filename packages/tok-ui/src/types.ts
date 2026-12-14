@@ -11,6 +11,12 @@ export interface DocumentSettings {
   title: string;
   /** Author name; written to the document metadata on save. */
   author?: string;
+  /** Real book cover image (data URL or asset path) shown on the shelf and preserved in document metadata. */
+  coverImage?: string;
+  /** Optional subtitle stamped beneath the book title on the bound shelf cover. */
+  coverSubtitle?: string;
+  /** Binding leather/cloth style preset ('auto' picks deterministically from the curated Torah palette). */
+  coverBinding?: 'auto' | 'burgundy' | 'navy' | 'mahogany' | 'obsidian' | 'olive';
   pageSize: '17x24' | 'A4' | 'B5' | 'Crown' | '15x21' | '12x17' | 'A5' | 'Custom';
   pageWidthMm: number;
   pageHeightMm: number;
@@ -57,6 +63,17 @@ export interface DocumentSettings {
   customTemplateId?: string;
   customTemplateName?: string;
   justification?: HebrewJustificationSettings;
+  sidenoteMarginSide?: 'outer' | 'spine' | 'right' | 'left';
+  opticalMarginEnabled?: boolean;
+  masoreticTypography?: boolean;
+  masoreticOptions?: {
+    contextualAlternates: boolean;
+    rareCantillation: boolean;
+    poeticAccentsEmet: boolean;
+    invertedNun: boolean;
+  };
+  normalizeNiqqud?: boolean;
+  hyphenationPolicy?: 'off' | 'maqaf' | 'morphological';
   cleanupOptions?: Record<string, unknown>;
 }
 
@@ -182,6 +199,9 @@ export interface HebrewJustificationSettings {
   tier2OheltaremMaxStretch: number; // e.g. 120%
   tier2OheltaremLetters: string[]; // ['א', 'ה', 'ל', 'ת', 'ר', 'ם']
   tier3MicroTrackingRange: number; // ±2%
+  tier2MaxStretchPercent?: number;
+  tier3MicroTrackingMax?: number;
+  tier2Letters?: string[];
 }
 
 export interface TypographySettings {
@@ -209,6 +229,9 @@ export interface TypographySettings {
   openerScope?: 'sections' | 'all';
   breakBefore?: 'Auto' | 'Page' | 'OddPage' | 'EvenPage';
   mayEndColumn?: boolean;
+  trackingEm?: number;
+  kerning?: boolean;
+  direction?: 'RTL' | 'LTR';
 }
 
 export interface MultiFlowItem {

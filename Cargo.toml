@@ -14,7 +14,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.52.4"
+version = "0.61.1"
 edition = "2021"
 authors = ["TypesetOK Core Team"]
 license-file = "LICENSE.md"
@@ -57,7 +57,7 @@ tok-layout-analyzer = { path = "crates/tok-layout-analyzer" }
 [profile.release]
 lto = "thin"
 codegen-units = 1
-strip = true
+strip = "debuginfo"
 
 [profile.dev]
 debug = "line-tables-only"

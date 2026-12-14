@@ -1372,6 +1372,42 @@ export function createDefaultParagraphStyles(): ParagraphStyleJson[] {
   ];
 }
 
+const stableDocIdCache = new WeakMap<MultiFlowDocumentState, {
+  docId: string;
+  sectionId: string;
+  paraIdMap: Map<string, string>;
+}>();
+
+const globalParaIdMap = new Map<string, string>();
+
+function ensureStableIds(state: MultiFlowDocumentState): {
+  docId: string;
+  sectionId: string;
+  paraIdMap: Map<string, string>;
+} {
+  let entry = stableDocIdCache.get(state);
+  if (!entry) {
+    const docId = isValidUlid(state.documentId) ? state.documentId! : generateCrockfordUlid();
+    const sectionId = isValidUlid(state.sectionId) ? state.sectionId! : generateCrockfordUlid();
+    state.documentId = docId;
+    state.sectionId = sectionId;
+    entry = { docId, sectionId, paraIdMap: globalParaIdMap };
+    stableDocIdCache.set(state, entry);
+  }
+  return entry;
+}
+
+export function resolveParagraphUlid(state: MultiFlowDocumentState, paraId: string): string {
+  if (isValidUlid(paraId)) return paraId;
+  const { paraIdMap } = ensureStableIds(state);
+  let mapped = paraIdMap.get(paraId);
+  if (!mapped) {
+    mapped = generateCrockfordUlid();
+    paraIdMap.set(paraId, mapped);
+  }
+  return mapped;
+}
+
 /**
  * Converts UI `MultiFlowDocumentState` to Rust `DocumentRoot` JSON format.
  */
@@ -1379,7 +1415,10 @@ export function documentStateToDocumentRoot(
   state: MultiFlowDocumentState,
   options?: { author?: string }
 ): DocumentRootJson {
-  const isProse = state.templateType === 'prose';
+  const { docId, sectionId } = ensureStableIds(state);
+  const isProse = state.templateType === 'prose' || state.templateType === 'blank';
+  const isBulletin = state.templateType === 'bulletin';
+  const isMikraot = state.templateType === 'mikraot';
   const defaultStyles = createDefaultParagraphStyles();
   const definedStyleIds = new Set(defaultStyles.map((s) => s.id));
 
@@ -1400,9 +1439,12 @@ export function documentStateToDocumentRoot(
     if (isProse && flowKey !== 'gemara' && flowKey !== 'main' && !(isApparatusFlow && paras.length > 0)) {
       continue;
     }
-    // An empty commentary flow still claims a column in the footnote_band layout,
-    // which squeezes the main text to a third of the frame.
+    // An empty commentary flow still claims a column in the footnote_band or bulletin layout,
+    // which squeezes the main text.
     if (state.templateType === 'notes' && (flowKey === 'rashi' || flowKey === 'tosafot') && paras.length === 0) {
+      continue;
+    }
+    if (isBulletin && flowKey === 'tosafot' && paras.length === 0) {
       continue;
     }
     let flowId = flowKey;
@@ -1414,10 +1456,19 @@ export function documentStateToDocumentRoot(
       flowType = 'Main';
     } else if (flowKey === 'rashi') {
       flowId = 'rashi';
-      flowType = 'CommentA';
+      if (isBulletin) {
+        flowType = 'Main';
+        placementRole = 'column';
+      } else {
+        flowType = 'CommentA';
+      }
     } else if (flowKey === 'tosafot') {
       flowId = 'tosafot';
       flowType = 'CommentB';
+    } else if (flowKey === 'notes' && isMikraot) {
+      flowId = 'notes';
+      flowType = 'CommentB';
+      placementRole = 'outer_margin';
     } else if (flowKey === 'notes' || isApparatusFlow) {
       flowId = flowKey;
       flowType = 'Footnote';
@@ -1428,7 +1479,7 @@ export function documentStateToDocumentRoot(
     }
 
     const convertedParas: ParagraphNodeJson[] = paras.map((p, idx) => {
-      const pid = isValidUlid(p.id) ? p.id : generateCrockfordUlid();
+      const pid = p.id ? resolveParagraphUlid(state, p.id) : generateCrockfordUlid();
       if (p.id) nodeIdMap.set(p.id, pid);
       const styleId = p.styleId || (
         flowKey === 'gemara' ? (isProse ? 'normal' : 'style-gemara-main') :
@@ -1658,8 +1709,10 @@ export function documentStateToDocumentRoot(
   let layoutKind: string | undefined;
   if (state.templateType === 'gemara') {
     layoutKind = 'tzurat_hadaf';
-  } else if (state.templateType === 'mikraot') {
+  } else if (isMikraot) {
     layoutKind = nonFootnoteFlowsCount >= 4 || linkedFlows.size >= 4 ? 'parallel_columns' : 'tzurat_hadaf';
+  } else if (isBulletin) {
+    layoutKind = 'parallel';
   } else if (state.templateType === 'notes') {
     layoutKind = 'footnote_band';
   } else if (linkedFlows.size >= 3) {
@@ -1669,7 +1722,7 @@ export function documentStateToDocumentRoot(
   }
 
   return {
-    id: generateCrockfordUlid(),
+    id: docId,
     metadata: {
       title: docTitle,
       author: options?.author || state.settings?.author || 'TypesetOK',
@@ -1677,14 +1730,30 @@ export function documentStateToDocumentRoot(
       primary_language: 'he',
       schema_version: '1.0',
       document_settings: state.settings
-        ? { ...state.settings, templateType: state.templateType }
+        ? {
+            ...state.settings,
+            templateType: state.templateType,
+            ...(state.settings.justification
+              ? {
+                  justification: {
+                    ...state.settings.justification,
+                    tier2MaxStretchPercent: Math.max(
+                      0,
+                      (state.settings.justification.tier2OheltaremMaxStretch ?? 120) - 100
+                    ),
+                    tier3MicroTrackingMax: state.settings.justification.tier3MicroTrackingRange ?? 2,
+                    tier2Letters: [...(state.settings.justification.tier2OheltaremLetters || [])]
+                  }
+                }
+              : {})
+          }
         : ({ templateType: state.templateType } as DocumentSettings)
     },
     paragraph_styles: defaultStyles,
     character_styles: [],
     sections: [
       {
-        id: generateCrockfordUlid(),
+        id: sectionId,
         name: docTitle,
         page_style: 'chapter-first',
         ...(layoutKind ? { layout_kind: layoutKind } : {}),

@@ -6,7 +6,9 @@ use tok_core::model::{DocumentRoot, Flow, FlowId, FlowType, ParagraphNode, Secti
 use tok_core::styles::{ColumnSpanMode, ParagraphStyle, Progression, StylePatch, TextAlignment};
 use tok_typeset::engine::{TypesettingEngine, TypesettingEngineConfig};
 use tok_typeset::geometry::PageLayoutBox;
-use tok_typeset::toc::{DynamicPageRefResolver, TocConfig, TocEntry, TocLayoutEngine, TocLayoutMode};
+use tok_typeset::toc::{
+    DynamicPageRefResolver, TocConfig, TocEntry, TocLayoutEngine, TocLayoutMode,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TocPreviewResponse {
@@ -101,20 +103,49 @@ pub fn insert_toc_section(
 
     match config.mode {
         TocLayoutMode::LineByLine => {
+            let eng_cfg = TypesettingEngineConfig::from_document_root(doc);
+            let content_w =
+                (eng_cfg.page_width_pt - eng_cfg.margin_inner_pt - eng_cfg.margin_outer_pt)
+                    .max(60.0);
+            let is_rtl = doc.metadata.progression != tok_core::styles::Progression::Ltr;
+            let engine = TypesettingEngine::new(eng_cfg);
+            let session = engine.font_manager.session(&config.font_family);
+            let dot_str = config.dot_leader_char.to_string();
+            let dot_w = session
+                .shape(&dot_str, config.font_size_pt, false)
+                .0
+                .total_width_pt
+                .max(1.5);
+            let space_w = session
+                .shape(" ", config.font_size_pt, false)
+                .0
+                .total_width_pt
+                .max(2.0);
             for (idx, entry) in preview.entries.iter().enumerate() {
                 let page_str = if config.use_gematria_pages {
                     entry.page_gematria.clone()
                 } else {
                     entry.page_number.to_string()
                 };
-                let dots: String = std::iter::repeat_n(config.dot_leader_char, 16).collect();
+                let indent = (entry.level.saturating_sub(1) as f32) * config.level_indent_pt;
+                let avail_w = (content_w - indent).max(40.0);
+                let title_w = session
+                    .shape(&entry.title, config.font_size_pt, is_rtl)
+                    .0
+                    .total_width_pt;
+                let page_w = session
+                    .shape(&page_str, config.font_size_pt, is_rtl)
+                    .0
+                    .total_width_pt;
+                let leader_w = (avail_w - title_w - page_w - space_w * 2.0).max(dot_w * 2.0);
+                let dot_count = ((leader_w / dot_w).floor() as usize).clamp(2, 120);
+                let dots: String = std::iter::repeat_n(config.dot_leader_char, dot_count).collect();
                 let text = format!("{} {} {}", entry.title, dots, page_str);
                 let mut para = ParagraphNode::new(
                     FractionalIndex::new(format!("{:04}", idx + 1)),
                     "toc-entry",
                     &text,
                 );
-                let indent = (entry.level.saturating_sub(1) as f32) * config.level_indent_pt;
                 if indent > 0.0 {
                     para.style_patches.push(StylePatch {
                         first_line_indent_pt: Some(indent),
@@ -163,4 +194,42 @@ pub fn insert_toc_section(
     }
 
     preview.entries
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generate_toc_preview_extracts_headings_and_ensure_styles_is_idempotent() {
+        let mut doc = DocumentRoot::new("ספר בדיקה");
+        doc.paragraph_styles.push(ParagraphStyle {
+            id: "heading-1".to_string(),
+            name: "כותרת פרק".to_string(),
+            ..ParagraphStyle::default()
+        });
+        let mut flow = Flow::new(FlowId::new("gemara"), FlowType::Main);
+        let mut heading_para = ParagraphNode::new(FractionalIndex::initial(), "heading-1", "פרק א");
+        heading_para.heading_level = Some(tok_core::outline::HierarchyLevel::Volume);
+        flow.add_paragraph(heading_para);
+        flow.add_paragraph(ParagraphNode::new(
+            FractionalIndex::between(Some(&FractionalIndex::initial()), None).unwrap(),
+            "default-body",
+            "גוף הטקסט של הפרק.",
+        ));
+        let mut sec = SectionNode::new("גוף הספר", "default");
+        sec.flows.push(flow);
+        doc.sections.push(sec);
+
+        let cfg = TocConfig::default();
+        let preview = generate_toc_preview(&doc, &cfg);
+        assert_eq!(preview.entries.len(), 1);
+        assert_eq!(preview.entries[0].title, "פרק א");
+        assert_eq!(preview.entries[0].page_number, 1);
+
+        ensure_toc_styles(&mut doc, &cfg);
+        let style_count = doc.paragraph_styles.len();
+        ensure_toc_styles(&mut doc, &cfg);
+        assert_eq!(doc.paragraph_styles.len(), style_count);
+    }
 }
