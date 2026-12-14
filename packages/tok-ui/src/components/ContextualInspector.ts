@@ -19,6 +19,7 @@ import { t, tf, i18n } from '../i18n';
 import { el, icon, button, iconButton, switchRow, segmented, selectField } from '../ui';
 import { DOCUMENT_FONTS, DEFAULT_DOCUMENT_FONT, FONT_WEIGHT_BOLD, FONT_WEIGHT_REGULAR, getAvailableFonts, onFontsChanged } from '../fonts';
 import { UpdatesBellButton } from '../updates/UpdatesBellButton';
+import { BOOK_KINDS } from './NewBookWizardModal';
 
 /**
  * Parses a scrubber field such as "11.5 pt", "-3 מ"מ" or "12,5". Returns null when no
@@ -549,12 +550,19 @@ export class ContextualInspector {
     if (stepNum === 1) {
       container.appendChild(el('p', 'tok-wiz-hint', undefined, 'העבר עכבר כדי לראות על העמוד, לחץ כדי להחיל'));
       const grid = el('div', 'tok-wiz-tpl-grid');
-      const templates: { id: string; title: string; desc: string }[] = [
-        { id: 'prose', title: 'ספר עיון', desc: 'טור אחד, הערות בתחתית' },
-        { id: 'notes', title: 'שו״ת', desc: 'כותרות לימין, אות פתיחה' },
-        { id: 'gemara', title: 'פירוש', desc: 'שני טורים, גופן קטן' },
-        { id: 'bulletin', title: 'קונטרס', desc: 'צפוף, פרקים ברצף' }
-      ];
+      // The same book kinds as the New Book dialog: a kind is a template plus a column
+      // count. "Commentary" is two columns of running text, not the Talmud page layout.
+      const templates = BOOK_KINDS.map((k) => ({
+        id: k.id,
+        template: k.template as string,
+        columns: k.columns,
+        drawColumnRule: Boolean(k.drawColumnRule),
+        title: t(k.titleKey as Parameters<typeof t>[0]),
+        desc: t(k.descKey as Parameters<typeof t>[0])
+      }));
+      const currentCols = this.documentSettings.columns || 1;
+      const current = templates.find((k) => k.template === this.documentSettings.templateType && k.columns === currentCols);
+      if (current) this.activeTemplateId = current.id;
       for (const tpl of templates) {
         const card = el('button', `tok-wiz-tpl-card${this.activeTemplateId === tpl.id ? ' is-active' : ''}`, {
           type: 'button',
@@ -565,7 +573,7 @@ export class ContextualInspector {
         card.addEventListener('mouseenter', () => {
           if (this.hoverPreviewTimer) clearTimeout(this.hoverPreviewTimer);
           this.hoverPreviewTimer = setTimeout(() => {
-            this.callbacks.onPreviewTemplate?.(tpl.id);
+            this.callbacks.onPreviewTemplate?.(tpl.template);
           }, 450);
         });
         card.addEventListener('mouseleave', () => {
@@ -582,7 +590,11 @@ export class ContextualInspector {
           }
           this.activeTemplateId = tpl.id;
           this.completedWizardSteps.add(1);
-          this.callbacks.onApplyTemplate?.(tpl.id);
+          this.documentSettings.columns = tpl.columns;
+          this.documentSettings.drawColumnRule = tpl.drawColumnRule;
+          this.documentSettings.templateType = tpl.template;
+          this.callbacks.onApplyTemplate?.(tpl.template);
+          this.callbacks.onDocumentChange({ columns: tpl.columns, drawColumnRule: tpl.drawColumnRule, templateType: tpl.template });
           this.render();
         });
         grid.appendChild(card);
